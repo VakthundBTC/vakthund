@@ -3,46 +3,12 @@
 In standard mode the node receives block announcements from connected peers. Because `net` sends `sendheaders` in the
 connection flow, a peer normally announces a new block with a `headers` message carrying the block's header. A peer
 falls back to an `inv` carrying only the block hash when it has more than 8 blocks to announce or does not yet know
-which blocks the node has ([processing inventory](#processing-inventory)). For every announced header `block-sync`
-decides whether it follows the tip or whether the chain has to be reorganized.
+which blocks the node has; `net` drops `inv` messages ([routing table](../modules/net/README.md#routing-table)), and the
+peer's next `headers` announcement catches up. For every announced header `block-sync` decides whether it follows the
+tip or whether the chain has to be reorganized.
 
-Each connected peer has a peer machine ([peer machine](../modules/block-sync/state-machines.md#peer-machine)). A
-machine handles one announcement at a time: an announcement that arrives while it is busy is dropped, and the peer's
-next announcement catches up.
-
-## Processing inventory
-
-An `inv` message announces objects by hash only: for a block, `block-sync` learns the 32-byte block hash H. So,
-`block-sync` uses `inv` only to learn about new headers. Upon receiving a message from the queue, it keeps
-the entries of type `MSG_BLOCK` while skipping all other entries. For each kept block hash, `block-sync` calls
-`chain.header(H)`, and skips hashes whose header is stored.
-
-For a new hash, `block-sync` obtains the header by sending `getheaders` to the announcing peer with a full locator of
-the active chain and `hash_stop = H`. This is the last common ancestor search of
-[processing headers](#processing-headers), entered directly, since there is no parent to look up. The `headers` answer
-carries the header of H and of every block between the active chain and H; from there the flow continues as for a
-header received in a `headers` message.
-
-Note, that `block-sync` does not answer an `inv` with `getdata` because blocks are requested only for stored headers.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant P as peer
-    participant N as net
-    participant BS as block-sync
-    participant C as chain
-    P -) N: inv [MSG_BLOCK H, other entries]
-    N -) BS: queue: {peer, "inv", inv}
-    Note over BS: keep MSG_BLOCK entries<br/>skip the others
-    BS ->> C: chain.header(H)
-    C -->> BS: not found
-    BS ->> N: net.send(peer, "getheaders", getheaders{locator, stop = H})
-    N -) P: getheaders
-    P -) N: headers (LCA + 1 ... H)
-    N -) BS: queue: {peer, "headers", headers}
-    Note over BS: processing headers
-```
+The [standard machine](../modules/block-sync/state-machines.md#standard-machine) takes one announcement at a time from
+the queue and works on it with the peer that sent it; the other announcements wait in the queue.
 
 ## Processing headers
 
@@ -91,18 +57,17 @@ at every entry, always ending with genesis. For a tip at height 1000 the heights
 About 20 hashes cover any chain length; the protocol allows at most 101. Because the locator is sparse further back, the
 block found by the peer can be below the actual fork point. The headers between them are already on our active chain:
 the LCA is found by walking back from H once the headers are stored
-([peer machine](../modules/block-sync/state-machines.md#peer-machine)).
+([standard machine](../modules/block-sync/state-machines.md#standard-machine)).
 
 ### Flow
 
 So, imagine we received a header from a peer. After validation (if successful) we have to find its theoretical height.
 We first try searching its parent in the `headers` table. If the entry exists, we will obtain all information we may
 need (i.e. height), and the LCA is found locally: walking back from the parent with `chain.header` until a header of
-the active chain. Otherwise, we start searching the last common ancestor (LCA) with the peer. A block hash from an `inv`
-has no known parent and starts the LCA search directly ([processing inventory](#processing-inventory)).
+the active chain. Otherwise, we start searching the last common ancestor (LCA) with the peer.
 
-The LCA search is a loop of `getheaders` requests to the peer that announced H. The first request carries a full locator
-of the active chain, each next request a locator consisting of the last header received; every request carries
+The LCA search is a loop of `net.get_headers` requests to the peer that announced H. The first request carries a full
+locator of the active chain, each next request a locator consisting of the last header received; every request carries
 `hash_stop = H`. After each `headers` answer:
 
 - if the answer has 2000 headers and does not end with H, the search continues with the next request;
@@ -110,9 +75,8 @@ of the active chain, each next request a locator consisting of the last header r
 - otherwise (fewer than 2000 headers without H, including an empty answer) H is no longer on the peer's active chain:
   the collected headers are discarded and H is dropped.
 
-An empty `headers` message from a peer with an outstanding `getheaders` is the answer to that request. A request that
-is not answered within the request timeout is sent again; when the peer has failed `sync_peer_attempts` times in a row
-([failed requests](../modules/block-sync/state-machines.md#failed-requests)), the search ends as a dropped H.
+An empty `headers` message is an answer too. A request that fails is tried again up to `sync_peer_attempts` times; then
+the search ends as a dropped H ([failed requests](../modules/block-sync/state-machines.md#failed-requests)).
 
 ```mermaid
 sequenceDiagram
@@ -127,14 +91,14 @@ sequenceDiagram
     C -->> BS: not found
     loop until an answer has fewer than 2000 headers or ends with H
         Note over BS: build locator
-        BS ->> N: net.send(peer, "getheaders", getheaders{locator, stop = H})
+        BS ->> N: net.get_headers(peer, locator, stop = H)
         N -) P: getheaders
         P -) N: headers (LCA + 1 ... H)
-        N -) BS: queue: {peer, headers}
+        N -->> BS: headers
     end
     alt the last answer ends with H
         Note over BS: collected headers = LCA + 1 ... H
-    else fewer than 2000 headers without H, or timeout
+    else fewer than 2000 headers without H, or the request failed
         Note over BS: discard collected headers, drop H
     end
     BS ->> C: chain.validate_headers(LCA + 1 ... H)
@@ -152,11 +116,12 @@ if it is at most the chain work of the tip, the headers LCA + 1 ... H are not st
 If the LCA is the current tip, we can just update it sequentially: this is a [reorg](mode-reorg.md) with k = 0. The
 blocks of the stored headers `tip + 1 ... H` are downloaded
 ([DownloadBlocks](../modules/block-sync/state-machines.md#downloadblocks)): blocks that are already stored are not
-requested; the others are requested from the peer that announced H, at most 16 at a time. Each received block is stored
-with `chain.store_block`. When the peer has failed `sync_peer_attempts` times in a row, the download is dropped: the
-headers and the blocks stored so far stay, and the next announcement leads to the remaining blocks. When every block is
-stored, they are connected with `chain.connect_block` in height order by the
-[reorg machine](../modules/block-sync/state-machines.md#reorg-machine).
+requested; the others are requested from the peer that announced H with `net.get_blocks`, `blocks_per_request` at a
+time. Each received block is stored with `chain.store_block`. When a request has failed `sync_peer_attempts` times, the
+download is dropped: the headers and the blocks stored so far stay, and the next announcement leads to the remaining
+blocks. When every block is stored, `block-sync` enters reorg mode, and the
+[reorg machine](../modules/block-sync/state-machines.md#reorg-machine) connects them with `chain.connect_block` in
+height order.
 
 ```mermaid
 sequenceDiagram
@@ -169,18 +134,16 @@ sequenceDiagram
     BS ->> C: chain.store_headers(headers[tip + 1 ... H])
     C -->> BS: ok
 
-    loop for H in headers[tip + 1 ... H]
-        alt !has_block(H)
-            BS ->> N: net.send(announcing peer, "getdata", getdata[H])
-            N -) P1: getdata
-            P1 -) N: block[H]
-            N -) BS: queue: {announcing peer, "block", block[H]}
-            Note over BS: if no answer within the request timeout, or notfound —<br/>send again. The peer failed sync_peer_attempts times in a row —<br/>drop the download, wait for the next announcement
-        end
-
-        BS ->> C: chain.store_block(block[H])
+    loop blocks_per_request blocks at a time, skipping the blocks with has_block
+        BS ->> N: net.get_blocks(announcing peer, hashes)
+        N -) P1: getdata
+        P1 -) N: blocks
+        N -->> BS: blocks
+        Note over BS: timeout or notfound — request again.<br/>Failed sync_peer_attempts times —<br/>drop the download, wait for the next announcement
+        BS ->> C: chain.store_block(block), for each block
         C -->> BS: stored, or rejected {mutated | consensus, reason}
     end
+    Note over BS: every block stored — reorg mode
 
     loop for B in tip + 1 ... H
         BS ->> C: chain.connect_block(B)

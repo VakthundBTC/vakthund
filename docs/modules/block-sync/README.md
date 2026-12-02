@@ -19,49 +19,43 @@ It selects peers using [net](../net/README.md) as the CRUD for peers.
 | Standard | [mode-standard.md](../../flows/mode-standard.md) |
 | Reorg    | [mode-reorg.md](../../flows/mode-reorg.md)       |
 
-`block-sync` is a loop around state machines: the IBD machine, one peer machine per connected peer, and the reorg
-machine ([state machines](state-machines.md)). It starts in IBD when the tip is the genesis block or below
-`minimum_chain_work`, and in standard mode otherwise; IBD ends in standard mode, and a reorg runs inside standard mode
-([modes](state-machines.md#modes)).
+`block-sync` is a loop around one state machine at a time, the machine of the current mode: the IBD machine, the
+standard machine or the reorg machine ([state machines](state-machines.md)). It starts in IBD when the tip is the
+genesis block or below `minimum_chain_work`, and in standard mode otherwise; IBD ends in standard mode, and standard and
+reorg mode follow each other ([modes](state-machines.md#modes)).
 
 ### State
 
-It only uses in-memory storage: the mode, the machines' states (candidate headers, requests in flight, the IBD
-machine's peer failures) and the [invalid blocks](state-machines.md#invalid-blocks).
+It only uses in-memory storage: the mode, the current machine's state and data (the candidate, the IBD machine's peer
+failures) and the [invalid blocks](state-machines.md#invalid-blocks).
 
 ### Communication
 
-The module takes peer messages from its [queue](state-machines.md#queue), filled by `net`, and has two ticks: one for
-[request timeouts](#request-timeout), one to learn the connected peers with `net.get_peers`
-([peers](state-machines.md#peers)). The module may call directly both `net` and `chain` modules:
+The module takes header announcements from its [queue](state-machines.md#queue), filled by `net`. It calls both `net`
+and `chain` directly; every call is synchronous, requests to peers included: `net` returns the peer's answer
+([requests](../net/README.md#requests)).
 
 | Module  | Calls                                                                                                               |
 |---------|---------------------------------------------------------------------------------------------------------------------|
-| `net`   | `get_peers`, `send`                                                                                                 |
+| `net`   | `get_peers`, `get_headers`, `get_blocks`                                                                            |
 | `chain` | `validate_headers`, `store_headers`, `header`, `header_at`, `tip`, `store_block`, `connect_block`, `disconnect_tip` |
 
-To obtain information from peers about the blockchain state, the module sends the following messages:
+Through `net`, the module asks peers for the following messages:
 
-| Command      | Content                                              | Used in                                                            |
-|--------------|------------------------------------------------------|--------------------------------------------------------------------|
-| `getheaders` | protocol version, block locator, stop hash           | header download, last common ancestor search, inventory processing |
-| `getdata`    | inventory items of type `MSG_WITNESS_BLOCK` (BIP144) | block download                                                     |
+| Call          | Message sent | Content                                              | Used in                                      |
+|---------------|--------------|------------------------------------------------------|----------------------------------------------|
+| `get_headers` | `getheaders` | protocol version, block locator, stop hash           | header download, last common ancestor search |
+| `get_blocks`  | `getdata`    | inventory items of type `MSG_WITNESS_BLOCK` (BIP144) | block download                               |
 
-### Request timeout
-
-Every `getheaders` and `getdata` that `block-sync` sends is a request with a deadline of `request_timeout_secs` seconds
-after sending. A request is answered when a message that matches it by peer and content arrives
-([routing](state-machines.md#routing)). A request that reaches its deadline unanswered, or a `getdata` answered with
-`notfound`, has failed. Deadlines are checked on a tick every second, so a request fails up to a second after its
-deadline. A failed request is sent again until its peer has failed `sync_peer_attempts` times in a row
-([failed requests](state-machines.md#failed-requests)).
+A request that fails (timeout, the peer disconnected, a block not found) is tried again up to `sync_peer_attempts`
+times; then the peer has failed ([failed requests](state-machines.md#failed-requests)).
 
 --- 
 
 ## Interface
 
-`block-sync` exposes no calls to other modules. Its only input from other modules is its queue, which they reach
-through a push-only interface: they can push a message, but cannot read the queue.
+`block-sync` exposes no calls to other modules. Its only input from other modules is its queue of header announcements,
+which `net` reaches through a push-only interface: it can push a message, but cannot read the queue.
 
 ---
 
@@ -69,8 +63,8 @@ through a push-only interface: they can push a message, but cannot read the queu
 
 ```toml
 [block-sync]
-request_timeout_secs = 60  # deadline of a getheaders or getdata request
-sync_peer_attempts = 3     # consecutive failed requests after which a peer has failed
+sync_peer_attempts = 3     # attempts of a request before its peer has failed
+blocks_per_request = 16    # blocks asked for in one get_blocks request
 # minimum_chain_work = "0x..." # below it the node is in IBD; optional, the defaults per network are below
 ```
 
