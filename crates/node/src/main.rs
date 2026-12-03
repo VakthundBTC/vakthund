@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use interfaces::net::Net;
+use interfaces::net::{Net, NetError};
 use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use net::NetManager;
 use node::config::Config;
@@ -14,6 +14,8 @@ use tokio::signal::unix::{SignalKind, signal};
 enum NodeError {
     #[error("net: {0}")]
     Net(#[from] net::Error),
+    #[error("net: {0}")]
+    NetCall(#[from] NetError),
     #[error("signal handler: {0}")]
     Signal(io::Error),
 }

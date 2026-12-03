@@ -11,6 +11,8 @@ pub struct NetConfig {
     /// Empties `peer-list` at start-up, so only the configured peers remain.
     pub clear_peer_list: bool,
     pub reconnect_delay_secs: u64,
+    /// How long a request waits for the peer's answer.
+    pub request_timeout_secs: u64,
 }
 
 impl Default for NetConfig {
@@ -19,6 +21,7 @@ impl Default for NetConfig {
             peers: Vec::new(),
             clear_peer_list: false,
             reconnect_delay_secs: 30,
+            request_timeout_secs: 60,
         }
     }
 }

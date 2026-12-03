@@ -1,5 +1,6 @@
 //! One connection to a peer (`docs/modules/net/README.md`, "Connection flow", "Pings",
-//! "Stopping"). The task reports what happens as [`Report`]s and never changes peer state itself.
+//! "Requests", "Stopping"). The task reports what happens as [`Report`]s and never changes peer
+//! state itself.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::pin;
@@ -11,26 +12,31 @@ use bitcoin_p2p_messages::address::Address;
 use bitcoin_p2p_messages::message::{CommandString, Ping, Pong};
 use bitcoin_p2p_messages::message_network::{UserAgent, VersionMessage};
 use bitcoin_p2p_messages::{Magic, ProtocolVersion, ServiceFlags};
-use interfaces::net::{PeerFeatures, PeerId};
+use interfaces::net::{NetError, PeerFeatures, PeerId};
 use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
-use tokio::time;
+use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::error::Error;
 use crate::frame::{read_frame, write_frame};
 use crate::ping::PingManager;
+use crate::requests::{
+    BlockResponse, HeadersResponse, NotFoundResponse, RegisteredRequests, Request,
+};
 use crate::routing::Command;
 
 /// For the TCP connection and the features exchange together.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 70016, the version Bitcoin Core sends.
-const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::WTXID_RELAY_VERSION;
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::WTXID_RELAY_VERSION;
 const USER_AGENT: &str = concat!("/vakthund:", env!("CARGO_PKG_VERSION"), "/");
+/// How often the waiting requests are checked against their deadlines.
+const TIMEOUT_CHECK: Duration = Duration::from_secs(1);
 
 type Frame = (CommandString, Vec<u8>);
 
@@ -55,16 +61,16 @@ pub enum Event {
 }
 
 pub struct ConnectionHandle {
-    outgoing: mpsc::UnboundedSender<Frame>,
+    outgoing: mpsc::UnboundedSender<Request>,
     token: CancellationToken,
 }
 
 impl ConnectionHandle {
-    /// Queues the message; it is written after the features exchange.
-    pub fn send(&self, command: CommandString, payload: Vec<u8>) -> Result<(), Error> {
+    /// The request is written after the features exchange.
+    pub fn request(&self, request: Request) -> Result<(), NetError> {
         self.outgoing
-            .send((command, payload))
-            .map_err(|_| Error::Closed)
+            .send(request)
+            .map_err(|_| NetError::Disconnected)
     }
 
     /// Ends the connection and the reconnects without a `Disconnected` event; does not wait for
@@ -84,6 +90,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
     address: SocketAddr,
     magic: Magic,
     reconnect_delay: Duration,
+    request_timeout: Duration,
     queue: Arc<Q>,
     reports: mpsc::UnboundedSender<Report>,
     token: CancellationToken,
@@ -93,6 +100,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
     let connection = Connection {
         peer,
         magic,
+        request_timeout,
         queue,
         reports,
         token: token.clone(),
@@ -112,7 +120,8 @@ pub fn spawn<Q: MessageQueue + 'static>(
             if connection.token.run_until_cancelled(delay).await.is_none() {
                 return;
             }
-            // Messages for the connection that ended are not sent on the next one.
+            // Requests for the connection that ended are not sent on the next one: dropping them
+            // tells their callers.
             while outgoing_rx.try_recv().is_ok() {}
             connection.report(Event::Reconnecting);
         }
@@ -123,6 +132,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
 struct Connection<Q> {
     peer: PeerId,
     magic: Magic,
+    request_timeout: Duration,
     queue: Arc<Q>,
     reports: mpsc::UnboundedSender<Report>,
     token: CancellationToken,
@@ -133,7 +143,7 @@ impl<Q: MessageQueue> Connection<Q> {
     async fn run(
         &self,
         address: SocketAddr,
-        outgoing: &mut mpsc::UnboundedReceiver<Frame>,
+        outgoing: &mut mpsc::UnboundedReceiver<Request>,
     ) -> Result<(), Error> {
         let connecting = async {
             let mut stream = TcpStream::connect(address).await?;
@@ -154,16 +164,23 @@ impl<Q: MessageQueue> Connection<Q> {
         // its bytes.
         let mut reading = pin!(next_frame(reader, self.magic));
         let mut pings = PingManager::new();
+        // Dropped when the connection ends, which tells the callers of the requests still waiting.
+        let mut registered = RegisteredRequests::default();
+        let mut timeout_checks = time::interval(TIMEOUT_CHECK);
+        timeout_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 (reader, frame) = &mut reading => {
                     reading.set(next_frame(reader, self.magic));
                     let (command, payload) = frame?;
-                    self.handle_command(&mut writer, &mut pings, command, payload).await?;
+                    self.handle_command(&mut writer, &mut pings, &mut registered, command, payload)
+                        .await?;
                 }
-                Some((command, payload)) = outgoing.recv() => {
-                    write_frame(&mut writer, self.magic, command, &payload).await?;
+                Some(request) = outgoing.recv() => {
+                    self.write(&mut writer, request.command(), &request.payload()).await?;
+                    registered.register(request, Instant::now() + self.request_timeout);
                 }
+                _ = timeout_checks.tick() => registered.expire(Instant::now()),
                 ping = pings.next_ping() => {
                     self.write(&mut writer, Command::Ping, &encode_to_vec(&ping?)).await?;
                 }
@@ -208,12 +225,12 @@ impl<Q: MessageQueue> Connection<Q> {
         }
     }
 
-    /// Answers pings, passes pongs to the [`PingManager`] and routes block-sync messages to its
-    /// queue.
+    /// `docs/modules/net/README.md`, "Routing table".
     async fn handle_command(
         &self,
         writer: &mut OwnedWriteHalf,
         pings: &mut PingManager,
+        registered: &mut RegisteredRequests,
         command_string: CommandString,
         payload: Vec<u8>,
     ) -> Result<(), Error> {
@@ -234,19 +251,31 @@ impl<Q: MessageQueue> Connection<Q> {
             // `version` and `verack` after the features exchange; `sendheaders` from the peer is
             // not acted on, the node does not announce blocks.
             Command::Version | Command::Verack | Command::SendHeaders => {}
-            Command::Headers
-            | Command::Block
-            | Command::Inv
-            | Command::NotFound
-            | Command::GetHeaders
-            | Command::GetData => {
-                let message = RoutedMessage {
-                    peer: self.peer,
-                    command: command_string,
-                    payload,
-                };
-                self.queue.push(message)?;
+            Command::Headers => {
+                // A `headers` that answers no request is an announcement.
+                let response = HeadersResponse::decode(&payload)?;
+                if registered.headers.offer_response(response).is_some() {
+                    let message = RoutedMessage {
+                        peer: self.peer,
+                        command: command_string,
+                        payload,
+                    };
+                    self.queue.push(message)?;
+                }
             }
+            // A `block` or `notfound` that answers no request is dropped.
+            Command::Block => {
+                let _ = registered
+                    .blocks
+                    .offer_response(BlockResponse::decode(&payload)?);
+            }
+            Command::NotFound => {
+                let _ = registered
+                    .blocks
+                    .offer_response(NotFoundResponse::decode(&payload)?);
+            }
+            // Not answered in v0.1; `inv` announcements are caught up by `headers` ones.
+            Command::Inv | Command::GetHeaders | Command::GetData => {}
         }
         Ok(())
     }
@@ -300,7 +329,7 @@ fn our_version(receiver: SocketAddr) -> Result<VersionMessage, Error> {
     ))
 }
 
-fn decode<T>(command: Command, payload: &[u8]) -> Result<T, Error>
+pub fn decode<T>(command: Command, payload: &[u8]) -> Result<T, Error>
 where
     T: Decode,
     <T::Decoder as Decoder>::Error: std::fmt::Debug,

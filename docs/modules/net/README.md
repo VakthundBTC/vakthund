@@ -99,19 +99,24 @@ A request is a direct call that sends a message to a peer and returns its answer
 [`get_headers`](#get_headersid-locator-stop) and [`get_blocks`](#get_blocksid-hashes). The caller waits until the answer
 arrives, or until the request fails.
 
-1. `net` checks that the peer is `connected`, builds the message, and gives it to the peer's connection together with
-   a reply channel. The connection writes the message and keeps the request; a peer has at most one request at a
-   time, and a newer one replaces it.
-2. The connection matches every message it reads against the request. A `headers` answers a `getheaders` when it is
-   empty or the parent of its first header is in the request's locator. A `block` answers the `getdata` that asked for
-   its hash, and a `notfound` each hash it names; the request is answered when every hash it asked for is.
-3. The answer is sent back through the reply channel, and the call returns it.
+1. `net` checks that the peer is `connected` and gives the request, with a reply channel, to the peer's connection.
+2. The connection writes the message and keeps the request, with a deadline `request_timeout_secs` later, in a list
+   of the requests of its kind.
+3. The connection decodes every `headers`, `block` and `notfound` it reads and offers it to the requests that such a
+   message may answer, in the order they were written; the first one it answers takes it. A `headers` answers a
+   `getheaders` when it is empty or the parent of its first header is in the request's locator. A `block` answers the
+   `getdata` that asked for its hash, and a `notfound` each hash it names; a `getdata` is answered when every hash it
+   asked for is.
+4. The answer is sent back through the reply channel, and the call returns it.
 
-The call waits at most `request_timeout_secs`. A request fails with:
+Once a second the connection fails the requests whose deadline has passed, so a request waits at most
+`request_timeout_secs` and a second. A request fails with:
 
-- `timeout`: no answer within `request_timeout_secs`;
-- `disconnected`: the connection ended while the request waited; the call returns at once;
-- `not connected`: the peer is not `connected` when the call is made.
+- `Timeout`: no answer before its deadline;
+- `Disconnected`: the connection ended while the request waited; the call returns at once;
+- `NotConnected`: the peer is not `connected` when the call is made.
+
+An answer that arrives after its request timed out answers nothing: a `headers` is then taken for an announcement.
 
 P2P messages carry no request id: the answer is recognised by the peer it comes from and by its content.
 
