@@ -1,8 +1,7 @@
 use bitcoin_p2p_messages::message::CommandStringError;
-use std::net::SocketAddr;
 
 use bitcoin_p2p_messages::{Magic, UnknownNetworkError};
-use interfaces::net::PeerId;
+use interfaces::net::NetError;
 use interfaces::queue::QueueError;
 use store::StoreError;
 
@@ -39,17 +38,9 @@ pub enum Error {
     Clock,
     #[error("the connection has ended")]
     Closed,
-    #[error("unknown peer {0}")]
-    UnknownPeer(PeerId),
-    #[error("peer {0} is not connected")]
-    NotConnected(PeerId),
-    #[error("peer {0} is connecting or connected")]
-    StillConnected(PeerId),
-    #[error("{address} gets the same peer id as {existing}")]
-    IdCollision {
-        address: SocketAddr,
-        existing: SocketAddr,
-    },
+    /// The peers' state, while `net` opens or runs.
+    #[error(transparent)]
+    Peers(#[from] NetError),
     /// A node failure: the node must stop.
     #[error("storage failure: {0}")]
     Storage(#[from] StoreError),

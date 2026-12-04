@@ -14,21 +14,24 @@ flowchart LR
         q[["block-sync queue"]]
     end
     peers <-- " TCP " --> net
-    net -- " routed peer messages " --> q
+    net -- " header announcements " --> q
     q --> bs
-    bs == " peers CRUD, send " ==> net
+    bs == " peers CRUD, requests " ==> net
     bs == " headers / blocks / tip CRUD,<br/>validation " ==> chain
 ```
 
 | Interaction                                                | Kind            | Direction              |
 |------------------------------------------------------------|-----------------|------------------------|
-| Peer messages owned by `block-sync`                        | in-memory queue | `net` → `block-sync`   |
-| Peers CRUD, sending a message to a peer                    | direct call     | `block-sync` → `net`   |
+| Header announcements                                       | in-memory queue | `net` → `block-sync`   |
+| Peers CRUD, requests to a peer that return its answer      | direct call     | `block-sync` → `net`   |
 | Header and block validation, CRUD for tip, headers, blocks | direct call     | `block-sync` → `chain` |
 
-`chain` calls no other module. `net` calls no other module; it only pushes routed messages into queues.
+`chain` calls no other module. `net` calls no other module; it only pushes header announcements into the `block-sync`
+queue.
 
-Queues are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the node stops.
+Queues are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the node stops. The
+node connects only to peers the operator chose and trusts, so a queue that fills up means something is wrong with them
+([queue](../modules/block-sync/state-machines.md#queue)).
 
 ## Module boundaries
 

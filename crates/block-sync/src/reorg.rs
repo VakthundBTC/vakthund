@@ -1,0 +1,161 @@
+//! The reorg machine (`docs/modules/block-sync/state-machines.md`, "Reorg machine").
+
+use bitcoin::{BlockHash, BlockHeight};
+use interfaces::chain::{Chain, ChainError};
+use interfaces::net::Net;
+
+use crate::active_chain::Fork;
+use crate::block_sync::BlockSync;
+use crate::error::Error;
+use crate::machine::{Mode, Outcome, StateMachine};
+
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+pub enum State {
+    Start,
+    RevertOldBlocks,
+    ConnectNewBlocks,
+    RevertNewBlocks,
+    ConnectOldBlocks,
+}
+
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+pub enum Event {
+    Fork,
+    Append,
+    OldBlocksReverted,
+    BlockRejected,
+    NewBlocksReverted,
+}
+
+pub struct ReorgMachine<N, C> {
+    cx: BlockSync<N, C>,
+    state: State,
+    lca: BlockHash,
+    /// The candidate's blocks after the LCA, in height order.
+    new_blocks: Vec<BlockHash>,
+    /// The active chain's blocks after the LCA, in height order; recorded in Start. k is their
+    /// number.
+    old_blocks: Vec<BlockHash>,
+}
+
+impl<N: Net, C: Chain> ReorgMachine<N, C> {
+    pub fn new(cx: BlockSync<N, C>, fork: Fork) -> Self {
+        Self {
+            cx,
+            state: State::Start,
+            lca: fork.lca,
+            new_blocks: fork.blocks,
+            old_blocks: Vec::new(),
+        }
+    }
+
+    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
+        &mut self.cx
+    }
+
+    pub fn into_context(self) -> BlockSync<N, C> {
+        self.cx
+    }
+
+    async fn start(&mut self) -> Result<Outcome<Event>, Error> {
+        let chain = &self.cx.chain;
+        let lca = chain
+            .header(self.lca)
+            .await?
+            .ok_or(ChainError::UnknownHeader)?;
+        let tip = chain.tip().await?;
+        self.old_blocks.clear();
+        for height in lca.height.to_u32() + 1..=tip.height.to_u32() {
+            let entry = chain
+                .header_at(BlockHeight::from_u32(height))
+                .await?
+                .ok_or(ChainError::UnknownHeader)?;
+            self.old_blocks.push(entry.header.block_hash());
+        }
+        let event = if self.old_blocks.is_empty() {
+            Event::Append
+        } else {
+            Event::Fork
+        };
+        Ok(Outcome::Event(event))
+    }
+
+    async fn revert_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
+        for _ in 0..self.old_blocks.len() {
+            self.cx.chain.disconnect_tip().await?;
+        }
+        Ok(Outcome::Event(Event::OldBlocksReverted))
+    }
+
+    /// Only `Consensus` is a rejection of the block; any other error means the chain is not
+    /// what the machine expects: a node failure.
+    async fn connect_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
+        for &hash in &self.new_blocks {
+            match self.cx.chain.connect_block(hash).await {
+                Ok(_) => {}
+                Err(ChainError::Consensus { .. }) => {
+                    self.cx.invalid_blocks.insert(hash);
+                    return Ok(Outcome::Event(Event::BlockRejected));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Outcome::ModeChange(Mode::Standard))
+    }
+
+    async fn revert_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
+        let mut tip = self.cx.chain.tip().await?;
+        while tip.hash != self.lca {
+            tip = self.cx.chain.disconnect_tip().await?;
+        }
+        if self.old_blocks.is_empty() {
+            Ok(Outcome::ModeChange(Mode::Standard))
+        } else {
+            Ok(Outcome::Event(Event::NewBlocksReverted))
+        }
+    }
+
+    /// A rejection is a node failure: these blocks were connected before.
+    async fn connect_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
+        for &hash in &self.old_blocks {
+            self.cx.chain.connect_block(hash).await?;
+        }
+        Ok(Outcome::ModeChange(Mode::Standard))
+    }
+}
+
+impl<N: Net, C: Chain> StateMachine for ReorgMachine<N, C> {
+    const NAME: &'static str = "reorg";
+    type State = State;
+    type Event = Event;
+
+    fn state(&self) -> State {
+        self.state
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+    }
+
+    async fn act(&mut self) -> Result<Outcome<Event>, Error> {
+        match self.state {
+            State::Start => self.start().await,
+            State::RevertOldBlocks => self.revert_old_blocks().await,
+            State::ConnectNewBlocks => self.connect_new_blocks().await,
+            State::RevertNewBlocks => self.revert_new_blocks().await,
+            State::ConnectOldBlocks => self.connect_old_blocks().await,
+        }
+    }
+
+    fn next(state: State, event: Event) -> Option<State> {
+        use {Event::*, State::*};
+        Some(match (state, event) {
+            (Start, Fork) => RevertOldBlocks,
+            (Start, Append) => ConnectNewBlocks,
+            (RevertOldBlocks, OldBlocksReverted) => ConnectNewBlocks,
+            (ConnectNewBlocks, BlockRejected) => RevertNewBlocks,
+            (RevertNewBlocks, NewBlocksReverted) => ConnectOldBlocks,
+            _ => return None,
+        })
+    }
+}

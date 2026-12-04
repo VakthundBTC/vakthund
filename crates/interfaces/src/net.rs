@@ -4,8 +4,9 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 
+use bitcoin::block::Header;
+use bitcoin::{Block, BlockHash};
 use bitcoin_p2p_messages::ServiceFlags;
-use bitcoin_p2p_messages::message::CommandString;
 
 /// Derived by `net` from the peer's address, so it stays the same across restarts. Shown as 16
 /// hex digits.
@@ -51,47 +52,75 @@ pub struct Peer {
     pub state: PeerState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NetError {
+    /// A request got no answer (`docs/modules/net/README.md`, "Requests"); not a node failure:
+    /// the caller may try again or give up on the peer.
+    #[error("no answer within the request timeout")]
+    Timeout,
+    #[error("the connection ended while the request waited")]
+    Disconnected,
+    #[error("peer {0} is not connected")]
+    NotConnected(PeerId),
+    #[error("unknown peer {0}")]
+    UnknownPeer(PeerId),
+    #[error("peer {0} is connecting or connected")]
+    StillConnected(PeerId),
+    #[error("{address} gets the same peer id as {existing}")]
+    IdCollision {
+        address: SocketAddr,
+        existing: SocketAddr,
+    },
+    /// The store engine failed; the message is the engine's error.
+    #[error("storage failure: {0}")]
+    Storage(String),
+}
+
+/// For each hash asked for, in order: the block, or `None` when the peer answered `notfound`.
+pub type Blocks = Vec<(BlockHash, Option<Block>)>;
+
 /// Every call that takes a peer id, except `get_peer`, fails for an unknown one.
 pub trait Net: Send + Sync {
-    type Error: std::error::Error + Send + Sync + 'static;
-
     fn get_peers(
         &self,
         state: Option<PeerState>,
-    ) -> impl Future<Output = Result<Vec<Peer>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<Peer>, NetError>> + Send;
 
-    fn get_peer(
-        &self,
-        id: PeerId,
-    ) -> impl Future<Output = Result<Option<Peer>, Self::Error>> + Send;
+    fn get_peer(&self, id: PeerId) -> impl Future<Output = Result<Option<Peer>, NetError>> + Send;
 
     /// Stores the peer in `peer-list` as `Known`; does not connect. A known address returns its
     /// peer.
     fn add_peer(
         &self,
         address: SocketAddr,
-    ) -> impl Future<Output = Result<PeerId, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<PeerId, NetError>> + Send;
 
     /// Removes the peer from `peer-list`. Fails for a peer that is not `Known` or that `net` is
     /// waiting to reconnect to: disconnect first.
-    fn remove_peer(&self, id: PeerId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn remove_peer(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send;
 
     /// Starts the connection flow if the peer is `Known` and `net` is not waiting to reconnect to
     /// it; does nothing otherwise.
-    fn connect(&self, id: PeerId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn connect(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send;
 
     /// Stops the connection and the reconnects; the peer becomes `Known` and stays in `peer-list`.
-    fn disconnect(&self, id: PeerId) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn disconnect(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send;
 
-    /// Fails for a peer that is not `Connected`. The payload is sent unchanged; the peer's answer,
-    /// if any, arrives through the queue of the command's owner.
-    fn send(
+    /// Sends `getheaders` and returns the headers of the peer's answer, possibly none.
+    fn get_headers(
         &self,
         id: PeerId,
-        command: CommandString,
-        payload: Vec<u8>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        locator: Vec<BlockHash>,
+        stop: BlockHash,
+    ) -> impl Future<Output = Result<Vec<Header>, NetError>> + Send;
+
+    /// Sends `getdata` (`MSG_WITNESS_BLOCK`) for the hashes and returns the peer's answer to each.
+    fn get_blocks(
+        &self,
+        id: PeerId,
+        hashes: Vec<BlockHash>,
+    ) -> impl Future<Output = Result<Blocks, NetError>> + Send;
 
     /// Closes every connection and waits for them, for a bounded time; `keep_connected` is kept.
-    fn stop(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn stop(&self) -> impl Future<Output = Result<(), NetError>> + Send;
 }
