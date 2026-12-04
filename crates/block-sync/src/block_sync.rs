@@ -19,7 +19,6 @@ pub struct BlockSync<N, C> {
     pub(crate) net: N,
     pub(crate) chain: C,
     pub(crate) settings: Settings,
-    #[expect(dead_code, reason = "read by the actions, not written yet")]
     pub(crate) invalid_blocks: HashSet<BlockHash>,
     #[expect(dead_code, reason = "read by Idle, not written yet")]
     pub(crate) announcements: QueueReceiver,

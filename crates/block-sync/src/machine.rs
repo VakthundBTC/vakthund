@@ -24,7 +24,6 @@ pub enum Mode {
     },
 }
 
-#[expect(dead_code, reason = "constructed by the actions, not written yet")]
 pub enum Outcome<E> {
     Event(E),
     /// Emitted by a terminal state, instead of an event.

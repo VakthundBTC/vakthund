@@ -1,13 +1,12 @@
 //! The reorg machine (`docs/modules/block-sync/state-machines.md`, "Reorg machine").
-#![expect(dead_code, reason = "the actions are not written yet")]
 
-use bitcoin::BlockHash;
-use interfaces::chain::Chain;
+use bitcoin::{BlockHash, BlockHeight};
+use interfaces::chain::{Chain, ChainError};
 use interfaces::net::Net;
 
 use crate::block_sync::BlockSync;
 use crate::error::Error;
-use crate::machine::{Outcome, StateMachine};
+use crate::machine::{Mode, Outcome, StateMachine};
 
 #[derive(Debug, Clone, Copy)]
 pub enum State {
@@ -33,9 +32,8 @@ pub struct ReorgMachine<N, C> {
     lca: BlockHash,
     /// The candidate's blocks after the LCA, in height order.
     new_blocks: Vec<BlockHash>,
-    /// tip − height(LCA), computed in Start.
-    k: Option<u32>,
-    /// The active chain's blocks after the LCA, in height order; recorded in Start when k > 0.
+    /// The active chain's blocks after the LCA, in height order; recorded in Start. k is their
+    /// number.
     old_blocks: Vec<BlockHash>,
 }
 
@@ -46,7 +44,6 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
             state: State::Start,
             lca,
             new_blocks,
-            k: None,
             old_blocks: Vec::new(),
         }
     }
@@ -56,23 +53,69 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
     }
 
     async fn start(&mut self) -> Result<Outcome<Event>, Error> {
-        todo!()
+        let chain = &self.cx.chain;
+        let lca = chain
+            .header(self.lca)
+            .await?
+            .ok_or(ChainError::UnknownHeader)?;
+        let tip = chain.tip().await?;
+        self.old_blocks.clear();
+        for height in lca.height.to_u32() + 1..=tip.height.to_u32() {
+            let entry = chain
+                .header_at(BlockHeight::from_u32(height))
+                .await?
+                .ok_or(ChainError::UnknownHeader)?;
+            self.old_blocks.push(entry.header.block_hash());
+        }
+        let event = if self.old_blocks.is_empty() {
+            Event::Append
+        } else {
+            Event::Fork
+        };
+        Ok(Outcome::Event(event))
     }
 
     async fn revert_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        todo!()
+        for _ in 0..self.old_blocks.len() {
+            self.cx.chain.disconnect_tip().await?;
+        }
+        Ok(Outcome::Event(Event::OldBlocksReverted))
     }
 
+    /// Only `Consensus` is a rejection of the block; any other error means the chain is not
+    /// what the machine expects: a node failure.
     async fn connect_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        todo!()
+        for &hash in &self.new_blocks {
+            match self.cx.chain.connect_block(hash).await {
+                Ok(_) => {}
+                Err(ChainError::Consensus { .. }) => {
+                    self.cx.invalid_blocks.insert(hash);
+                    return Ok(Outcome::Event(Event::BlockRejected));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Outcome::ModeChange(Mode::Standard))
     }
 
     async fn revert_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        todo!()
+        let mut tip = self.cx.chain.tip().await?;
+        while tip.hash != self.lca {
+            tip = self.cx.chain.disconnect_tip().await?;
+        }
+        if self.old_blocks.is_empty() {
+            Ok(Outcome::ModeChange(Mode::Standard))
+        } else {
+            Ok(Outcome::Event(Event::NewBlocksReverted))
+        }
     }
 
+    /// A rejection is a node failure: these blocks were connected before.
     async fn connect_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        todo!()
+        for &hash in &self.old_blocks {
+            self.cx.chain.connect_block(hash).await?;
+        }
+        Ok(Outcome::ModeChange(Mode::Standard))
     }
 }
 
