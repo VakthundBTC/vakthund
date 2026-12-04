@@ -9,7 +9,7 @@ use crate::block_sync::BlockSync;
 use crate::error::Error;
 use crate::machine::{Mode, Outcome, StateMachine};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum State {
     Start,
     RevertOldBlocks,
@@ -18,7 +18,7 @@ pub enum State {
     ConnectOldBlocks,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum Event {
     Fork,
     Append,

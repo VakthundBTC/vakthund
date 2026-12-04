@@ -1,7 +1,7 @@
 //! How a machine runs (`docs/modules/block-sync/state-machines.md`, "Actions and transitions").
 
-use std::fmt::Debug;
 use std::future::Future;
+use std::time::Duration;
 
 use interfaces::chain::Chain;
 use interfaces::net::Net;
@@ -22,10 +22,16 @@ pub enum Mode {
 
 pub enum Outcome<E> {
     Event(E),
-    /// No event until an input arrives.
-    Wait,
+    /// No event until what it waits for; the loop then runs the action again.
+    Wait(Until),
     /// Emitted by a terminal state, instead of an event.
     ModeChange(Mode),
+}
+
+pub enum Until {
+    /// The loop puts it in the context.
+    Input,
+    Delay(Duration),
 }
 
 /// What the loop puts in the context for an action that waits.
@@ -35,8 +41,8 @@ pub enum Input {
 
 pub trait StateMachine {
     const NAME: &'static str;
-    type State: Copy + Debug;
-    type Event: Copy + Debug;
+    type State: Copy + Into<&'static str>;
+    type Event: Copy + Into<&'static str>;
 
     fn state(&self) -> Self::State;
     fn set_state(&mut self, state: Self::State);
@@ -47,24 +53,38 @@ pub trait StateMachine {
     /// Pure. `None` when the state has no transition on the event.
     fn next(state: Self::State, event: Self::Event) -> Option<Self::State>;
 
-    /// The action of the current state, and the transition on its event: `Event(())` once it is
-    /// taken.
-    async fn step(&mut self) -> Result<Outcome<()>, Error> {
+    /// The action of the current state, and the transition on its event.
+    async fn step(&mut self) -> Result<Outcome<Transition>, Error> {
         match self.act().await? {
             Outcome::Event(event) => {
-                let state = self.state();
-                let next = Self::next(state, event).ok_or_else(|| Error::Transition {
+                let from = self.state();
+                let to = Self::next(from, event).ok_or(Error::Transition {
                     machine: Self::NAME,
-                    state: format!("{state:?}"),
-                    event: format!("{event:?}"),
+                    state: from.into(),
+                    event: event.into(),
                 })?;
-                self.set_state(next);
-                Ok(Outcome::Event(()))
+                self.set_state(to);
+                Ok(Outcome::Event(Transition {
+                    machine: Self::NAME,
+                    from: from.into(),
+                    event: event.into(),
+                    to: to.into(),
+                }))
             }
-            Outcome::Wait => Ok(Outcome::Wait),
+            Outcome::Wait(until) => Ok(Outcome::Wait(until)),
             Outcome::ModeChange(mode) => Ok(Outcome::ModeChange(mode)),
         }
     }
+}
+
+/// A step the loop can log.
+#[derive(Debug, Clone, Copy)]
+#[expect(dead_code, reason = "read by the logs, not written yet")]
+pub struct Transition {
+    pub machine: &'static str,
+    pub from: &'static str,
+    pub event: &'static str,
+    pub to: &'static str,
 }
 
 /// The machine of the current mode.
@@ -84,7 +104,7 @@ impl<N: Net, C: Chain> Machine<N, C> {
         }
     }
 
-    pub async fn step(&mut self) -> Result<Outcome<()>, Error> {
+    pub async fn step(&mut self) -> Result<Outcome<Transition>, Error> {
         match self {
             Self::Ibd(machine) => machine.step().await,
             Self::Standard(machine) => machine.step().await,
@@ -92,12 +112,14 @@ impl<N: Net, C: Chain> Machine<N, C> {
         }
     }
 
-    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
-        match self {
+    /// For the action that waits for an input; it takes it when it runs again.
+    pub fn set_input(&mut self, input: Input) {
+        let cx = match self {
             Self::Ibd(machine) => machine.context_mut(),
             Self::Standard(machine) => machine.context_mut(),
             Self::Reorg(machine) => machine.context_mut(),
-        }
+        };
+        cx.input = Some(input);
     }
 
     /// Ends the machine; its context goes to the next one.

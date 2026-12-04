@@ -21,12 +21,12 @@ announcement: the loop takes them from the [queue](#queue) ([the loop](#the-loop
 Every machine works the same way. A machine is a state, a plain tag, and the data of the machine. Its behaviour is two
 functions:
 
-- The action of the current state, `act() -> Event | Wait`. It may call `chain` and `net`, and change the machine's
-  data, but never the state. It runs when its state is entered, does its whole work, waiting for whatever it calls, and
-  returns an event, or `Wait` when it has nothing to do until an input from outside the machine arrives. The loop then
-  puts the input in the context and runs the same action again, which takes the input and returns an event
-  ([the loop](#the-loop)). In v0.1 the only input is a header announcement, and only the standard machine's Idle
-  returns `Wait`.
+- The action of the current state, `act() -> Event | Wait(until)`. It may call `chain` and `net`, and change the
+  machine's data, but never the state. It runs when its state is entered, does its whole work, waiting for whatever it
+  calls, and returns an event, or `Wait` when it has nothing to do until an input from outside the machine arrives or
+  a delay passes; `until` says which. The loop then runs the same action again, an input put in the context first
+  ([the loop](#the-loop)). In v0.1 the only input is a header announcement, which the standard machine's Idle waits
+  for, and the only delay is the IBD machine's ChoosePeer [peer wait](#constants).
 - The transition, `next(state, event) -> state`. It is pure: the new state depends only on the state and the event.
 
 An event returned by an action is pushed to the internal queue. When the loop takes it, `next` gives the new state and
@@ -57,11 +57,15 @@ machine of the new mode in its first state.
 any other event goes to the machine's `next`, the new state is entered, its action runs, and the action's event is
 pushed to the internal queue. Creating a machine enters its first state the same way.
 
-When the action returns `Wait`, the internal queue is empty, and the loop waits for the next input. It puts the input
-in the context ([context](#context)) and runs the action of the current state again, which takes the input; its event
-is pushed to the internal queue. The internal queue always goes first, so inputs are taken only while an action
-waits. In v0.1 the only input is the next header announcement from the [queue](#queue), taken when the standard
-machine is in Idle.
+When the action returns `Wait`, the internal queue is empty, and the loop waits for what the action waits for:
+
+- an input: the loop waits for the next one, puts it in the context ([context](#context)) and runs the action of the
+  current state again, which takes the input. In v0.1 the only input is the next header announcement from the
+  [queue](#queue), taken when the standard machine is in Idle;
+- a delay: the loop sleeps for it and runs the action of the current state again.
+
+The action's event is then pushed to the internal queue. The internal queue always goes first, so inputs are taken
+only while an action waits for one.
 
 The answers of `net` are not inputs: they are waited for inside the actions ([calls](#calls)). So the machine of the
 current mode runs from state to state until its `ModeChange`, and the loop gets control after every action.
@@ -137,7 +141,6 @@ The IBD machine downloads the header chain of one peer, the sync peer, then its 
 ```mermaid
 stateDiagram-v2
     [*] --> ChoosePeer
-    ChoosePeer --> ChoosePeer: NoPeer
     ChoosePeer --> LocateHeaders: PeerChosen
     LocateHeaders --> HeadersDownload: MoreHeaders
     HeadersDownload --> HeadersDownload: MoreHeaders
@@ -152,7 +155,6 @@ stateDiagram-v2
 
 | Event            | Emitted by                                     | When                                                                                    |
 |------------------|------------------------------------------------|-----------------------------------------------------------------------------------------|
-| `NoPeer`         | ChoosePeer                                     | no peer to choose, after waiting a second                                               |
 | `PeerChosen`     | ChoosePeer                                     | a sync peer is chosen                                                                   |
 | `MoreHeaders`    | LocateHeaders, HeadersDownload                 | an answer of 2000 headers is stored                                                     |
 | `HeadersDone`    | LocateHeaders, HeadersDownload                 | the last answer is stored, and the candidate's chain work is above `minimum_chain_work` |
@@ -175,10 +177,10 @@ chooses a peer with a permanent failure again.
 
 ### ChoosePeer
 
-| Holds       | —                                                                                                                                                                                                                                                                                                             |
-|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Calls `net.get_peers(connected)` and takes the peers whose features include `NODE_NETWORK` and `NODE_WITNESS` and that have no permanent failure. It chooses a peer without a failure, or, if every one has failed, the one whose temporary failure is the oldest. With no peer to choose, it waits a second. |
-| Emits       | `PeerChosen`, with the chosen peer as the sync peer. `NoPeer` when there is no peer to choose: at start-up, while `net` is still connecting, or when every peer has failed permanently, which waits for the operator to connect new peers.                                                                    |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                      |
+|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Calls `net.get_peers(connected)` and takes the peers whose features include `NODE_NETWORK` and `NODE_WITNESS` and that have no permanent failure. It chooses a peer without a failure, or, if every one has failed, the one whose temporary failure is the oldest. With no peer to choose, it returns `Wait` for the [peer wait](#constants), and runs again after it. |
+| Emits       | `PeerChosen`, with the chosen peer as the sync peer. Nothing while there is no peer to choose: at start-up, while `net` is still connecting, or when every peer has failed permanently, which waits for the operator to connect new peers.                                                                                                                             |
 
 ### LocateHeaders
 
@@ -245,10 +247,10 @@ machine works on a candidate.
 
 ### Idle
 
-| Holds       | —                                                                                                                                                                                                    |
-|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Drops the data of the previous candidate. With no input, returns `Wait`: the loop waits for the next header announcement from the queue, puts it in the context and runs Idle again, which takes it. |
-| Emits       | For the announcement: `HeadersAnnounced` if it is not empty and contains no invalid block. `AnnouncementDropped` otherwise: Idle is entered again and waits for the next one.                        |
+| Holds       | —                                                                                                                                                                                                                 |
+|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Drops the data of the previous candidate. With no input, returns `Wait` for an input: the loop waits for the next header announcement from the queue, puts it in the context and runs Idle again, which takes it. |
+| Emits       | For the announcement: `HeadersAnnounced` if it is not empty and contains no invalid block. `AnnouncementDropped` otherwise: Idle is entered again and waits for the next one.                                     |
 
 ### CheckingHeader
 

@@ -1,4 +1,5 @@
 use interfaces::chain::ChainError;
+use interfaces::net::NetError;
 
 /// Every error is a node failure.
 #[derive(Debug, thiserror::Error)]
@@ -7,8 +8,8 @@ pub enum Error {
     #[error("{machine} machine: no transition from {state} on {event}")]
     Transition {
         machine: &'static str,
-        state: String,
-        event: String,
+        state: &'static str,
+        event: &'static str,
     },
     /// An action found the data its state holds missing.
     #[error("{machine} machine: {data} missing")]
@@ -21,4 +22,7 @@ pub enum Error {
     QueueClosed,
     #[error("chain: {0}")]
     Chain(#[from] ChainError),
+    /// A call to `net` that is not a request to a peer.
+    #[error("net: {0}")]
+    Net(#[from] NetError),
 }

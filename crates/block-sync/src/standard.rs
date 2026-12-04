@@ -13,12 +13,12 @@ use interfaces::queue::RoutedMessage;
 use crate::active_chain::Fork;
 use crate::block_sync::BlockSync;
 use crate::error::Error;
-use crate::machine::{Input, Mode, Outcome, StateMachine};
+use crate::machine::{Input, Mode, Outcome, StateMachine, Until};
 
 /// Headers in one `headers` message.
 const MAX_HEADERS: usize = 2000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum State {
     Idle,
     CheckingHeader,
@@ -27,7 +27,7 @@ pub enum State {
     DownloadBlocks,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum Event {
     AnnouncementDropped,
     HeadersAnnounced,
@@ -87,7 +87,7 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.collected.clear();
         self.download = None;
         match self.cx.input.take() {
-            None => Ok(Outcome::Wait),
+            None => Ok(Outcome::Wait(Until::Input)),
             Some(Input::Announcement(message)) => Ok(Outcome::Event(self.announced(message))),
         }
     }
@@ -107,9 +107,15 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
     }
 
     async fn checking_header(&mut self) -> Result<Outcome<Event>, Error> {
-        let headers = self.announced.take().ok_or(missing("announced headers"))?;
+        let headers = self.announced.take().ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "announced headers",
+        })?;
         let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
-            return Err(missing("announced headers"));
+            return Err(Error::MissingData {
+                machine: Self::NAME,
+                data: "announced headers",
+            });
         };
         self.target = Some(last.block_hash());
         if self.cx.chain.header(first.prev_blockhash).await?.is_none() {
@@ -125,14 +131,23 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
     }
 
     async fn download_headers(&mut self) -> Result<Outcome<Event>, Error> {
-        let last = self.collected.last().ok_or(missing("headers collected"))?;
+        let last = self.collected.last().ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "headers collected",
+        })?;
         self.receive_headers(vec![last.block_hash()]).await
     }
 
     async fn download_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        let peer = self.peer.ok_or(missing("peer"))?;
+        let peer = self.peer.ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "peer",
+        })?;
         if self.download.is_none() {
-            let target = self.target.ok_or(missing("candidate"))?;
+            let target = self.target.ok_or(Error::MissingData {
+                machine: Self::NAME,
+                data: "candidate",
+            })?;
             let fork = self.cx.fork(target).await?;
             if fork
                 .blocks
@@ -143,7 +158,10 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
             }
             self.download = Some(Download { fork, next: 0 });
         }
-        let download = self.download.as_mut().ok_or(missing("download"))?;
+        let download = self.download.as_mut().ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "download",
+        })?;
 
         let mut batch = Vec::new();
         while batch.len() < self.cx.settings.blocks_per_request
@@ -185,14 +203,23 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         if !done {
             return Ok(Outcome::Event(Event::MoreBlocks));
         }
-        let download = self.download.take().ok_or(missing("download"))?;
+        let download = self.download.take().ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "download",
+        })?;
         Ok(Outcome::ModeChange(Mode::Reorg(download.fork)))
     }
 
     /// LocateHeaders and DownloadHeaders: asks for the headers up to H after the locator.
     async fn receive_headers(&mut self, locator: Vec<BlockHash>) -> Result<Outcome<Event>, Error> {
-        let peer = self.peer.ok_or(missing("peer"))?;
-        let target = self.target.ok_or(missing("H"))?;
+        let peer = self.peer.ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "peer",
+        })?;
+        let target = self.target.ok_or(Error::MissingData {
+            machine: Self::NAME,
+            data: "H",
+        })?;
         let Some(headers) = self.cx.get_headers(peer, locator, target).await else {
             return Ok(Outcome::Event(Event::CandidateDropped));
         };
@@ -236,13 +263,6 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         headers
             .iter()
             .any(|header| self.cx.invalid_blocks.contains(&header.block_hash()))
-    }
-}
-
-fn missing(data: &'static str) -> Error {
-    Error::MissingData {
-        machine: "standard",
-        data,
     }
 }
 

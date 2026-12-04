@@ -10,7 +10,7 @@ use interfaces::net::Net;
 
 use crate::config::BlockSyncConfig;
 use crate::error::Error;
-use crate::machine::{Input, Machine, Mode, Outcome};
+use crate::machine::{Input, Machine, Mode, Outcome, Until};
 use crate::queue::QueueReceiver;
 
 /// The context of the machines ("Context"): handed from machine to machine.
@@ -45,10 +45,9 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         }
     }
 
-    /// One step of the current machine per pass, and the next announcement while it waits;
-    /// returns only on a node failure. How it stops is not specified yet
-    /// (`docs/architecture/overview.md`, "Lifecycle").
-    pub async fn run(self, mut announcements: QueueReceiver) -> Result<Infallible, Error> {
+    /// The machine of the mode `block-sync` starts in ("Modes"): IBD when the tip is the genesis
+    /// block or below `minimum_chain_work`, standard mode otherwise.
+    async fn init_machine(self) -> Result<Machine<N, C>, Error> {
         let tip = self.chain.tip().await?;
         let mode = if tip.height == BlockHeight::ZERO
             || tip.chain_work < self.settings.minimum_chain_work
@@ -57,14 +56,22 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         } else {
             Mode::Standard
         };
-        let mut machine = Machine::new(mode, self);
+        Ok(Machine::new(mode, self))
+    }
+
+    /// One step of the current machine per pass, and the next announcement while it waits;
+    /// returns only on a node failure. How it stops is not specified yet
+    /// (`docs/architecture/overview.md`, "Lifecycle").
+    pub async fn run(self, mut announcements: QueueReceiver) -> Result<Infallible, Error> {
+        let mut machine = self.init_machine().await?;
         loop {
             match machine.step().await? {
-                Outcome::Event(()) => {}
-                Outcome::Wait => {
+                Outcome::Event(_transition) => {}
+                Outcome::Wait(Until::Input) => {
                     let message = announcements.recv().await.ok_or(Error::QueueClosed)?;
-                    machine.context_mut().input = Some(Input::Announcement(message));
+                    machine.set_input(Input::Announcement(message));
                 }
+                Outcome::Wait(Until::Delay(delay)) => tokio::time::sleep(delay).await,
                 Outcome::ModeChange(mode) => machine = Machine::new(mode, machine.into_context()),
             }
         }
