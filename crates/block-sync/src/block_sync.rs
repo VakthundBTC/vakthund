@@ -11,6 +11,7 @@ use interfaces::net::Net;
 use crate::config::BlockSyncConfig;
 use crate::error::Error;
 use crate::machine::{Machine, Mode};
+use crate::queue::QueueReceiver;
 
 /// The context of the machines ("Context"): handed from machine to machine.
 pub struct BlockSync<N, C> {
@@ -20,6 +21,8 @@ pub struct BlockSync<N, C> {
     pub(crate) settings: Settings,
     #[expect(dead_code, reason = "read by the actions, not written yet")]
     pub(crate) invalid_blocks: HashSet<BlockHash>,
+    #[expect(dead_code, reason = "read by Idle, not written yet")]
+    pub(crate) announcements: QueueReceiver,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +35,13 @@ pub(crate) struct Settings {
 }
 
 impl<N: Net, C: Chain> BlockSync<N, C> {
-    pub fn new(net: N, chain: C, config: &BlockSyncConfig, network: Network) -> Self {
+    pub fn new(
+        net: N,
+        chain: C,
+        announcements: QueueReceiver,
+        config: &BlockSyncConfig,
+        network: Network,
+    ) -> Self {
         Self {
             net,
             chain,
@@ -42,6 +51,7 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
                 minimum_chain_work: config.minimum_chain_work(network),
             },
             invalid_blocks: HashSet::new(),
+            announcements,
         }
     }
 

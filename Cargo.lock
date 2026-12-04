@@ -242,6 +242,7 @@ dependencies = [
  "interfaces",
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
