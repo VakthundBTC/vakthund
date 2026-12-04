@@ -66,6 +66,10 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         }
     }
 
+    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
+        &mut self.cx
+    }
+
     pub fn into_context(self) -> BlockSync<N, C> {
         self.cx
     }

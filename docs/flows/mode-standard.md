@@ -7,8 +7,8 @@ which blocks the node has; `net` drops `inv` messages ([routing table](../module
 peer's next `headers` announcement catches up. For every announced header `block-sync` decides whether it follows the
 tip or whether the chain has to be reorganized.
 
-The [standard machine](../modules/block-sync/state-machines.md#standard-machine) takes one announcement at a time from
-the queue and works on it with the peer that sent it; the other announcements wait in the queue.
+The [standard machine](../modules/block-sync/state-machines.md#standard-machine) works on one announcement at a time,
+taken from the queue when it is in Idle, with the peer that sent it; the other announcements wait in the queue.
 
 ## Processing headers
 

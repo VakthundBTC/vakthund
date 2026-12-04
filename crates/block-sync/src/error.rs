@@ -10,6 +10,15 @@ pub enum Error {
         state: String,
         event: String,
     },
+    /// An action found the data its state holds missing.
+    #[error("{machine} machine: {data} missing")]
+    MissingData {
+        machine: &'static str,
+        data: &'static str,
+    },
+    /// `net` has dropped the push side of the queue.
+    #[error("the announcement queue is closed")]
+    QueueClosed,
     #[error("chain: {0}")]
     Chain(#[from] ChainError),
 }

@@ -14,7 +14,6 @@ pub struct Fork {
     pub blocks: Vec<BlockHash>,
 }
 
-#[expect(dead_code, reason = "used by the machines, not written yet")]
 impl<N: Net, C: Chain> BlockSync<N, C> {
     /// A full locator (`docs/flows/mode-standard.md`, "Block locator").
     pub(crate) async fn full_locator(&self) -> Result<Vec<BlockHash>, Error> {
@@ -31,7 +30,7 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         Ok(locator)
     }
 
-    /// `header_at` of its height returns it.
+    /// Whether the header is on the active chain: `chain.header_at` of its height returns it.
     pub(crate) async fn is_active(&self, entry: &HeaderEntry) -> Result<bool, Error> {
         let active = self.chain.header_at(entry.height).await?;
         Ok(active.is_some_and(|active| active.header == entry.header))

@@ -239,6 +239,7 @@ name = "block-sync"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
+ "bitcoin-p2p-messages",
  "interfaces",
  "serde",
  "thiserror",

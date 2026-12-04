@@ -5,6 +5,7 @@ use std::future::Future;
 
 use interfaces::chain::Chain;
 use interfaces::net::Net;
+use interfaces::queue::RoutedMessage;
 
 use crate::active_chain::Fork;
 use crate::block_sync::BlockSync;
@@ -13,7 +14,6 @@ use crate::ibd::IbdMachine;
 use crate::reorg::ReorgMachine;
 use crate::standard::StandardMachine;
 
-#[expect(dead_code, reason = "constructed by the actions, not written yet")]
 pub enum Mode {
     Ibd,
     Standard,
@@ -22,8 +22,15 @@ pub enum Mode {
 
 pub enum Outcome<E> {
     Event(E),
+    /// No event until an input arrives.
+    Wait,
     /// Emitted by a terminal state, instead of an event.
     ModeChange(Mode),
+}
+
+/// What the loop puts in the context for an action that waits.
+pub enum Input {
+    Announcement(RoutedMessage),
 }
 
 pub trait StateMachine {
@@ -40,9 +47,9 @@ pub trait StateMachine {
     /// Pure. `None` when the state has no transition on the event.
     fn next(state: Self::State, event: Self::Event) -> Option<Self::State>;
 
-    /// The action of the current state, and the transition on its event. `Some` on
-    /// `ModeChange`.
-    async fn step(&mut self) -> Result<Option<Mode>, Error> {
+    /// The action of the current state, and the transition on its event: `Event(())` once it is
+    /// taken.
+    async fn step(&mut self) -> Result<Outcome<()>, Error> {
         match self.act().await? {
             Outcome::Event(event) => {
                 let state = self.state();
@@ -52,9 +59,10 @@ pub trait StateMachine {
                     event: format!("{event:?}"),
                 })?;
                 self.set_state(next);
-                Ok(None)
+                Ok(Outcome::Event(()))
             }
-            Outcome::ModeChange(mode) => Ok(Some(mode)),
+            Outcome::Wait => Ok(Outcome::Wait),
+            Outcome::ModeChange(mode) => Ok(Outcome::ModeChange(mode)),
         }
     }
 }
@@ -76,11 +84,19 @@ impl<N: Net, C: Chain> Machine<N, C> {
         }
     }
 
-    pub async fn step(&mut self) -> Result<Option<Mode>, Error> {
+    pub async fn step(&mut self) -> Result<Outcome<()>, Error> {
         match self {
             Self::Ibd(machine) => machine.step().await,
             Self::Standard(machine) => machine.step().await,
             Self::Reorg(machine) => machine.step().await,
+        }
+    }
+
+    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
+        match self {
+            Self::Ibd(machine) => machine.context_mut(),
+            Self::Standard(machine) => machine.context_mut(),
+            Self::Reorg(machine) => machine.context_mut(),
         }
     }
 

@@ -13,23 +13,29 @@ time: a candidate that is dropped is found again from a later announcement.
 
 In v0.1 every call a machine makes is synchronous: an action makes it and has its result before it goes on. This holds
 for the calls to `chain` and for the calls to `net`, requests to peers included: `net.get_headers` and `net.get_blocks`
-return the peer's answer, or fail ([requests](../net/README.md#requests)). The standard machine's Idle waits the same
-way for the next header announcement from the [queue](#queue).
+return the peer's answer, or fail ([requests](../net/README.md#requests)). An action never waits for a header
+announcement: the loop takes them from the [queue](#queue) ([the loop](#the-loop)).
 
 ## Actions and transitions
 
 Every machine works the same way. A machine is a state, a plain tag, and the data of the machine. Its behaviour is two
 functions:
 
-- The action of the current state, `act() -> Event`. It may call `chain` and `net`, take an announcement from the
-  [queue](#queue), and change the machine's data, but never the state. It runs when its state is entered, does its
-  whole work, waiting for whatever it calls, and always returns an event.
+- The action of the current state, `act() -> Event | Wait`. It may call `chain` and `net`, and change the machine's
+  data, but never the state. It runs when its state is entered, does its whole work, waiting for whatever it calls, and
+  returns an event, or `Wait` when it has nothing to do until an input from outside the machine arrives. The loop then
+  puts the input in the context and runs the same action again, which takes the input and returns an event
+  ([the loop](#the-loop)). In v0.1 the only input is a header announcement, and only the standard machine's Idle
+  returns `Wait`.
 - The transition, `next(state, event) -> state`. It is pure: the new state depends only on the state and the event.
 
 An event returned by an action is pushed to the internal queue. When the loop takes it, `next` gives the new state and
 the new state is entered: its action runs. An event that leads back to the same state enters it again. Since one
 machine runs at a time and each action returns one event, the internal queue holds at most one event; it keeps every
 transition passing through the loop.
+
+An action that would run long does a part of its work and returns an event that leads back to its state, as
+`MoreHeaders` and `MoreBlocks` do: the loop gets control between the parts.
 
 The data a state holds is in the machine, not in the state tag. Each state's action sets up the data it needs, and
 each state's data is kept together, so that it is either all there or not at all. An action that finds its data missing
@@ -51,9 +57,14 @@ machine of the new mode in its first state.
 any other event goes to the machine's `next`, the new state is entered, its action runs, and the action's event is
 pushed to the internal queue. Creating a machine enters its first state the same way.
 
-The loop takes no other input: everything a machine waits for, the answers of `net` and the announcements of the
-queue, it waits for inside an action. So the machine of the current mode runs from state to state until its
-`ModeChange`, and the queue is read only when the standard machine is in Idle.
+When the action returns `Wait`, the internal queue is empty, and the loop waits for the next input. It puts the input
+in the context ([context](#context)) and runs the action of the current state again, which takes the input; its event
+is pushed to the internal queue. The internal queue always goes first, so inputs are taken only while an action
+waits. In v0.1 the only input is the next header announcement from the [queue](#queue), taken when the standard
+machine is in Idle.
+
+The answers of `net` are not inputs: they are waited for inside the actions ([calls](#calls)). So the machine of the
+current mode runs from state to state until its `ModeChange`, and the loop gets control after every action.
 
 ### Modes
 
@@ -64,10 +75,10 @@ stored, and reorg mode back to standard mode, whose machine starts again in Idle
 
 ### Queue
 
-`net` pushes header announcements to the queue ([routing table](../net/README.md#routing-table)); the standard
-machine's Idle takes them in order. The queue holds at most 256 MiB of payloads. A push that would exceed that is a node
-failure, and the node stops: the node connects only to peers the operator chose and trusts, so a full queue means they
-flood it ([overview](../../architecture/overview.md)).
+`net` pushes header announcements to the queue ([routing table](../net/README.md#routing-table)); the loop takes them
+in order, while an action waits ([the loop](#the-loop)). The queue holds at most 256 MiB of payloads. A push that
+would exceed that is a node failure, and the node stops: the node connects only to peers the operator chose and
+trusts, so a full queue means they flood it ([overview](../../architecture/overview.md)).
 
 During IBD and reorg mode the queue is not read. IBD can last days, so the bound is large: honest peers announce about
 one header per block each, which is far below 256 MiB. The announcements left in the queue when standard mode starts
@@ -75,8 +86,8 @@ are mostly stale and handled quickly, since their headers are stored or have no 
 
 ### Invalid blocks
 
-`block-sync` keeps a set of the blocks found invalid by consensus: `store_block` rejected `{consensus}`, or
-`connect_block` rejected. A candidate chain that contains one of them is dropped. The set is in memory and is lost on a
+`block-sync` keeps a set of the blocks found invalid by consensus: `store_block` or `connect_block` rejected
+`{consensus}`. A candidate chain that contains one of them is dropped. The set is in memory and is lost on a
 restart: after a restart an invalid chain may be downloaded once more, and is found invalid again.
 
 ### Constants
@@ -91,11 +102,12 @@ restart: after a restart an invalid chain may be downloaded once more, and is fo
 
 An action reads and calls only what its context gives it. Every machine's context has the general part:
 
-| Field   | What it is                                      |
-|---------|-------------------------------------------------|
-| `net`   | the [net](../net/README.md#interface) calls     |
-| `chain` | the [chain](../chain/README.md#interface) calls |
-| now     | the time the action runs                        |
+| Field   | What it is                                                                       |
+|---------|----------------------------------------------------------------------------------|
+| `net`   | the [net](../net/README.md#interface) calls                                      |
+| `chain` | the [chain](../chain/README.md#interface) calls                                  |
+| now     | the time the action runs                                                         |
+| input   | the input the loop gave ([the loop](#the-loop)), taken by the action that waited |
 
 The rest of a context is the machine's own:
 
@@ -233,10 +245,10 @@ machine works on a candidate.
 
 ### Idle
 
-| Holds       | —                                                                                                                                                                          |
-|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Drops the data of the previous candidate, and waits for the next header announcement from the queue.                                                                       |
-| Emits       | `HeadersAnnounced` for an announcement that is not empty and contains no invalid block. `AnnouncementDropped` otherwise: Idle is entered again and waits for the next one. |
+| Holds       | —                                                                                                                                                                                                    |
+|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Drops the data of the previous candidate. With no input, returns `Wait`: the loop waits for the next header announcement from the queue, puts it in the context and runs Idle again, which takes it. |
+| Emits       | For the announcement: `HeadersAnnounced` if it is not empty and contains no invalid block. `AnnouncementDropped` otherwise: Idle is entered again and waits for the next one.                        |
 
 ### CheckingHeader
 
@@ -291,14 +303,14 @@ stateDiagram-v2
     ConnectOldBlocks --> [*]: ModeChange
 ```
 
-| Event               | Emitted by                                                  | When                                                                                      |
-|---------------------|-------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| `Fork`              | Start                                                       | k > 0: the tip is not the LCA; the old blocks are recorded                                |
-| `Append`            | Start                                                       | k = 0: the tip is the LCA                                                                 |
-| `OldBlocksReverted` | RevertOldBlocks                                             | the tip is the LCA                                                                        |
-| `BlockRejected`     | ConnectNewBlocks                                            | `connect_block` rejected a block, which is added to the [invalid blocks](#invalid-blocks) |
-| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                 | the tip is the LCA again                                                                  |
-| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks | the reorg has ended, connected or rolled back: to standard mode                           |
+| Event               | Emitted by                                                  | When                                                                                                   |
+|---------------------|-------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
+| `Fork`              | Start                                                       | k > 0: the tip is not the LCA; the old blocks are recorded                                             |
+| `Append`            | Start                                                       | k = 0: the tip is the LCA                                                                              |
+| `OldBlocksReverted` | RevertOldBlocks                                             | the tip is the LCA                                                                                     |
+| `BlockRejected`     | ConnectNewBlocks                                            | `connect_block` rejected a block by consensus, which is added to the [invalid blocks](#invalid-blocks) |
+| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                 | the tip is the LCA again                                                                               |
+| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks | the reorg has ended, connected or rolled back: to standard mode                                        |
 
 The machine keeps, in every state:
 
@@ -325,10 +337,10 @@ The machine keeps, in every state:
 
 ### ConnectNewBlocks
 
-| Holds       | —                                                                                                                                                          |
-|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.connect_block` for the new blocks in height order, until one is rejected; a rejected block is added to the [invalid blocks](#invalid-blocks). |
-| Emits       | `ModeChange` to standard mode when every new block is connected. `BlockRejected` when one is rejected.                                                     |
+| Holds       | —                                                                                                                                                                 |
+|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Calls `chain.connect_block` for the new blocks in height order, until one is rejected by consensus; that block is added to the [invalid blocks](#invalid-blocks). |
+| Emits       | `ModeChange` to standard mode when every new block is connected. `BlockRejected` when one is rejected by consensus.                                               |
 
 ### RevertNewBlocks
 
@@ -344,5 +356,5 @@ The machine keeps, in every state:
 | On entering | Calls `chain.connect_block` for the old blocks in height order. The tip is the old tip again. |
 | Emits       | `ModeChange` to standard mode: rolled back                                                    |
 
-A rejection in ConnectOldBlocks, whose blocks were connected before, and any error from `chain` other than a
-rejection, are an error of the action: a node failure.
+Any other error from `chain`, a rejection that is not by consensus included, and any rejection in ConnectOldBlocks,
+whose blocks were connected before, are an error of the action: a node failure.

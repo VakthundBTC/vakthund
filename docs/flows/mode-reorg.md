@@ -28,10 +28,10 @@ A reorg proceeds as follows, with k = tip − height(A):
    not moved since A was found: only a reorg moves it, and none runs while the standard machine works on a candidate.
 4. `block-sync` records the blocks of the active chain after A and calls `chain.disconnect_tip` k times. The tip block
    is then A.
-5. `block-sync` calls `chain.connect_block` for (A+1)..B in height order. If a block is rejected, it is added to the
-   [invalid blocks](../modules/block-sync/state-machines.md#invalid-blocks) and the reorg is rolled back:
-   `chain.disconnect_tip` until the tip is A, then `chain.connect_block` for the recorded blocks. A rejection while
-   reconnecting them is a node failure: they were connected before.
+5. `block-sync` calls `chain.connect_block` for (A+1)..B in height order. If a block is rejected by consensus, it is
+   added to the [invalid blocks](../modules/block-sync/state-machines.md#invalid-blocks) and the reorg is rolled back:
+   `chain.disconnect_tip` until the tip is A, then `chain.connect_block` for the recorded blocks. Any other rejection
+   is a node failure, and so is a rejection while reconnecting them: they were connected before.
 6. `block-sync` enters standard mode, whose machine starts in Idle and waits for the next announcement.
 
 ```mermaid

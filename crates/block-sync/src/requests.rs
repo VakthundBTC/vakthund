@@ -10,7 +10,6 @@ use interfaces::net::{Net, NetError, PeerId};
 
 use crate::block_sync::BlockSync;
 
-#[expect(dead_code, reason = "used by the machines, not written yet")]
 impl<N: Net, C: Chain> BlockSync<N, C> {
     pub(crate) async fn get_headers(
         &self,
