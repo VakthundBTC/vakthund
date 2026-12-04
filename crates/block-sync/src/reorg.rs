@@ -4,6 +4,7 @@ use bitcoin::{BlockHash, BlockHeight};
 use interfaces::chain::{Chain, ChainError};
 use interfaces::net::Net;
 
+use crate::active_chain::Fork;
 use crate::block_sync::BlockSync;
 use crate::error::Error;
 use crate::machine::{Mode, Outcome, StateMachine};
@@ -38,12 +39,12 @@ pub struct ReorgMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ReorgMachine<N, C> {
-    pub fn new(cx: BlockSync<N, C>, lca: BlockHash, new_blocks: Vec<BlockHash>) -> Self {
+    pub fn new(cx: BlockSync<N, C>, fork: Fork) -> Self {
         Self {
             cx,
             state: State::Start,
-            lca,
-            new_blocks,
+            lca: fork.lca,
+            new_blocks: fork.blocks,
             old_blocks: Vec::new(),
         }
     }

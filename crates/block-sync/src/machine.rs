@@ -3,10 +3,10 @@
 use std::fmt::Debug;
 use std::future::Future;
 
-use bitcoin::BlockHash;
 use interfaces::chain::Chain;
 use interfaces::net::Net;
 
+use crate::active_chain::Fork;
 use crate::block_sync::BlockSync;
 use crate::error::Error;
 use crate::ibd::IbdMachine;
@@ -17,11 +17,7 @@ use crate::standard::StandardMachine;
 pub enum Mode {
     Ibd,
     Standard,
-    /// The candidate's LCA and its blocks after the LCA, in height order.
-    Reorg {
-        lca: BlockHash,
-        blocks: Vec<BlockHash>,
-    },
+    Reorg(Fork),
 }
 
 pub enum Outcome<E> {
@@ -76,7 +72,7 @@ impl<N: Net, C: Chain> Machine<N, C> {
         match mode {
             Mode::Ibd => Self::Ibd(IbdMachine::new(cx)),
             Mode::Standard => Self::Standard(StandardMachine::new(cx)),
-            Mode::Reorg { lca, blocks } => Self::Reorg(ReorgMachine::new(cx, lca, blocks)),
+            Mode::Reorg(fork) => Self::Reorg(ReorgMachine::new(cx, fork)),
         }
     }
 

@@ -15,7 +15,6 @@ use crate::queue::QueueReceiver;
 
 /// The context of the machines ("Context"): handed from machine to machine.
 pub struct BlockSync<N, C> {
-    #[expect(dead_code, reason = "read by the actions, not written yet")]
     pub(crate) net: N,
     pub(crate) chain: C,
     pub(crate) settings: Settings,
@@ -26,7 +25,6 @@ pub struct BlockSync<N, C> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Settings {
-    #[expect(dead_code, reason = "read by the actions, not written yet")]
     pub sync_peer_attempts: u32,
     #[expect(dead_code, reason = "read by the actions, not written yet")]
     pub blocks_per_request: usize,
