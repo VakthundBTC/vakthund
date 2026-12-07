@@ -7,13 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitcoin::Network;
+use bitcoin::block::Header;
+use bitcoin::{BlockHash, Network};
 use bitcoin_p2p_messages::Magic;
-use bitcoin_p2p_messages::message::CommandString;
-use interfaces::net::{Net, Peer, PeerId, PeerState};
+use interfaces::net::{Blocks, Net, NetError, Peer, PeerId, PeerState};
 use interfaces::queue::MessageQueue;
-use store::{Store, TableSpec};
-use tokio::sync::{Mutex, mpsc};
+use store::{Store, StoreError, TableSpec};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -22,6 +22,7 @@ use crate::config::NetConfig;
 use crate::connection::{self, ConnectionHandle, Event, Report};
 use crate::error::Error;
 use crate::peer_list::{PeerList, PeerRecord, peer_id};
+use crate::requests::{BlocksRequest, HeadersRequest, Request};
 
 /// How long [`Net::stop`] waits for the connections to close.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +30,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct NetManager<Q> {
     magic: Magic,
     reconnect_delay: Duration,
+    request_timeout: Duration,
     queue: Arc<Q>,
     store: Store,
     peers: Mutex<PeerRegistry>,
@@ -55,11 +57,11 @@ struct PeerEntry {
 
 impl PeerRegistry {
     /// Whether the address is known. Its id taken by another address is an error.
-    fn contains(&self, address: SocketAddr) -> Result<bool, Error> {
+    fn contains(&self, address: SocketAddr) -> Result<bool, NetError> {
         match self.entries.get(&peer_id(&address)) {
             None => Ok(false),
             Some(entry) if entry.address == address => Ok(true),
-            Some(entry) => Err(Error::IdCollision {
+            Some(entry) => Err(NetError::IdCollision {
                 address,
                 existing: entry.address,
             }),
@@ -79,8 +81,8 @@ impl PeerRegistry {
         id
     }
 
-    fn get_mut(&mut self, id: PeerId) -> Result<&mut PeerEntry, Error> {
-        self.entries.get_mut(&id).ok_or(Error::UnknownPeer(id))
+    fn get_mut(&mut self, id: PeerId) -> Result<&mut PeerEntry, NetError> {
+        self.entries.get_mut(&id).ok_or(NetError::UnknownPeer(id))
     }
 }
 
@@ -124,6 +126,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
         Ok(Self {
             magic,
             reconnect_delay: Duration::from_secs(config.reconnect_delay_secs),
+            request_timeout: Duration::from_secs(config.request_timeout_secs),
             queue,
             store,
             peers: Mutex::new(peers),
@@ -192,7 +195,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
     }
 
     /// Written to `peer-list` first, so memory never holds a choice that is not stored.
-    fn keep_connected(&self, entry: &mut PeerEntry, keep_connected: bool) -> Result<(), Error> {
+    fn keep_connected(&self, entry: &mut PeerEntry, keep_connected: bool) -> Result<(), NetError> {
         if entry.record.keep_connected == keep_connected {
             return Ok(());
         }
@@ -200,18 +203,32 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
             keep_connected,
             ..entry.record.clone()
         };
-        self.store.put::<PeerList>(&entry.address, &record)?;
+        self.store
+            .put::<PeerList>(&entry.address, &record)
+            .map_err(storage)?;
         entry.record = record;
         Ok(())
     }
 
-    fn start(&self, peers: &mut PeerRegistry, id: PeerId) -> Result<(), Error> {
+    /// Gives the request to the peer's connection. The lock is released before the caller waits
+    /// for the answer.
+    async fn request(&self, id: PeerId, request: Request) -> Result<(), NetError> {
+        let mut peers = self.peers.lock().await;
+        let entry = peers.get_mut(id)?;
+        match (&entry.state, &entry.connection) {
+            (PeerState::Connected, Some(connection)) => connection.request(request),
+            _ => Err(NetError::NotConnected(id)),
+        }
+    }
+
+    fn start(&self, peers: &mut PeerRegistry, id: PeerId) -> Result<(), NetError> {
         let entry = peers.get_mut(id)?;
         let handle = connection::spawn(
             id,
             entry.address,
             self.magic,
             self.reconnect_delay,
+            self.request_timeout,
             Arc::clone(&self.queue),
             self.reports_tx.clone(),
             self.stopped.child_token(),
@@ -224,9 +241,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
 }
 
 impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
-    type Error = Error;
-
-    async fn get_peers(&self, state: Option<PeerState>) -> Result<Vec<Peer>, Error> {
+    async fn get_peers(&self, state: Option<PeerState>) -> Result<Vec<Peer>, NetError> {
         let peers = self.peers.lock().await;
         let peers = peers
             .entries
@@ -237,12 +252,12 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
         Ok(peers)
     }
 
-    async fn get_peer(&self, id: PeerId) -> Result<Option<Peer>, Error> {
+    async fn get_peer(&self, id: PeerId) -> Result<Option<Peer>, NetError> {
         let peers = self.peers.lock().await;
         Ok(peers.entries.get(&id).map(|entry| peer(id, entry)))
     }
 
-    async fn add_peer(&self, address: SocketAddr) -> Result<PeerId, Error> {
+    async fn add_peer(&self, address: SocketAddr) -> Result<PeerId, NetError> {
         let mut peers = self.peers.lock().await;
         if peers.contains(address)? {
             return Ok(peer_id(&address));
@@ -251,23 +266,27 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
             keep_connected: false,
             features: None,
         };
-        self.store.put::<PeerList>(&address, &record)?;
+        self.store
+            .put::<PeerList>(&address, &record)
+            .map_err(storage)?;
         Ok(peers.insert(address, record))
     }
 
-    async fn remove_peer(&self, id: PeerId) -> Result<(), Error> {
+    async fn remove_peer(&self, id: PeerId) -> Result<(), NetError> {
         let mut peers = self.peers.lock().await;
         let entry = peers.get_mut(id)?;
         // Also a peer waiting to reconnect: removing the entry would lose its task's handle.
         if entry.connection.is_some() {
-            return Err(Error::StillConnected(id));
+            return Err(NetError::StillConnected(id));
         }
-        self.store.delete::<PeerList>(&entry.address)?;
+        self.store
+            .delete::<PeerList>(&entry.address)
+            .map_err(storage)?;
         peers.entries.remove(&id);
         Ok(())
     }
 
-    async fn connect(&self, id: PeerId) -> Result<(), Error> {
+    async fn connect(&self, id: PeerId) -> Result<(), NetError> {
         let mut peers = self.peers.lock().await;
         let entry = peers.get_mut(id)?;
         self.keep_connected(entry, true)?;
@@ -278,7 +297,7 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
         Ok(())
     }
 
-    async fn disconnect(&self, id: PeerId) -> Result<(), Error> {
+    async fn disconnect(&self, id: PeerId) -> Result<(), NetError> {
         let mut peers = self.peers.lock().await;
         let entry = peers.get_mut(id)?;
         self.keep_connected(entry, false)?;
@@ -289,29 +308,44 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
         Ok(())
     }
 
-    async fn send(
+    async fn get_headers(
         &self,
         id: PeerId,
-        command: CommandString,
-        payload: Vec<u8>,
-    ) -> Result<(), Error> {
-        let mut peers = self.peers.lock().await;
-        let entry = peers.get_mut(id)?;
-        match (&entry.state, &entry.connection) {
-            (PeerState::Connected, Some(connection)) => connection.send(command, payload),
-            _ => Err(Error::NotConnected(id)),
+        locator: Vec<BlockHash>,
+        stop: BlockHash,
+    ) -> Result<Vec<Header>, NetError> {
+        let (reply, answer) = oneshot::channel();
+        let request = HeadersRequest::new(locator, stop, reply);
+        self.request(id, Request::Headers(request)).await?;
+        // A dropped sender: the connection ended before the answer.
+        answer.await.unwrap_or(Err(NetError::Disconnected))
+    }
+
+    async fn get_blocks(&self, id: PeerId, hashes: Vec<BlockHash>) -> Result<Blocks, NetError> {
+        // Nothing would answer it.
+        if hashes.is_empty() {
+            return Ok(Vec::new());
         }
+        let (reply, answer) = oneshot::channel();
+        self.request(id, Request::Blocks(BlocksRequest::new(hashes, reply)))
+            .await?;
+        answer.await.unwrap_or(Err(NetError::Disconnected))
     }
 
     /// `docs/modules/net/README.md`, "Stopping". Waits at most `STOP_TIMEOUT`: a connection
     /// still writing to a peer that does not read is left behind.
-    async fn stop(&self) -> Result<(), Error> {
+    async fn stop(&self) -> Result<(), NetError> {
         self.stopped.cancel();
         self.tracker.close();
         // Not an error: the docs let `net` stop anyway.
         let _ = time::timeout(STOP_TIMEOUT, self.tracker.wait()).await;
         Ok(())
     }
+}
+
+/// As `chain`: the message is the store engine's error.
+fn storage(error: StoreError) -> NetError {
+    NetError::Storage(error.to_string())
 }
 
 fn peer(id: PeerId, entry: &PeerEntry) -> Peer {
