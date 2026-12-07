@@ -53,36 +53,46 @@ If the pong is missing we disconnect the peer; its state becomes `known` and `ne
 
 ## Requesting a peer
 
+A request is a direct call to `net` that returns the peer's answer ([requests](../modules/net/README.md#requests)).
+
 ```mermaid
 sequenceDiagram
+    autonumber
     participant S as block-sync
     participant N as net
+    participant C as connection to the peer
     participant P as peer
-    Note over S: 1. decide on the recipient peer
-    Note over S: 2. form a raw P2P message<br/>(command, payload)
-    S ->> N: 3. net.send(peer, command, payload)
-    Note over N: 4. prepare the message
-    N -) P: message
+    S ->> N: net.get_headers(peer, locator, stop)
+    Note over N: check the peer is connected<br/>build getheaders
+    N -) C: getheaders, reply channel
+    C -) P: getheaders
+    P -) C: headers
+    Note over C: matches the request:<br/>empty, or first header's parent in the locator
+    C -) N: headers, through the reply channel
+    N -->> S: headers
+    Note over N: no answer within request_timeout_secs — timeout<br/>the connection ends — disconnected
 ```
 
 ---
 
-## Processing a request
+## Header announcements
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant P as peer
-    participant N as net
+    participant C as connection to the peer
     participant Q as block-sync queue
     participant S as block-sync
-    P -) N: message
-    Note over N: check the message header<br/>decide on message processor
-    N -) Q: push {peer, command, payload} to corresponding queue
-    Q -) S: consume {peer, command, payload}
-    Note over S: parse payload, process, prepare response if needed
-    S ->> N: net.send(peer, command, payload)
+    P -) C: headers
+    Note over C: answers no request — an announcement
+    C -) Q: push {peer, "headers", payload}
+    Q -) S: consume {peer, "headers", payload}
+    Note over S: standard mode — processing headers
 ```
+
+Every other message that answers no request, `inv` included, is dropped
+([routing table](../modules/net/README.md#routing-table)).
 
 ### Example
 
@@ -92,20 +102,16 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant S as block-sync
-    participant Q as queue
     participant N as net
     participant P as peer
     Note over S: build the block locator<br/>heights 1000 … 990, 988, 984, … 480, 0
-    S ->> N: net.send(peer, getheaders, payload)
-    Note over N: add the message header<br/>magic, "getheaders", length, checksum
+    S ->> N: net.get_headers(peer, locator, stop = 0)
     N -) P: getheaders
     Note over P: first locator hash on its chain: height 1000<br/>take up to 2000 headers after it
     P -) N: headers (heights 1001 … 3000)
-    Note over N: check the message header<br/>"headers" is owned by block-sync
-    N -) Q: push {peer, headers, payload}
-    Q -) S: consume {peer, headers, payload}
-    Note over S: parse 2000 headers<br/>first header's parent is the block at 1000
+    Note over N: first header's parent is in the locator — the answer
+    N -->> S: 2000 headers
 ```
 
-> Note: P2P messages carry no request id. `block-sync` recognises the `headers` message as the answer to its
-`getheaders` by the peer it comes from and by its content: the first header's parent is a block from the locator.
+> Note: P2P messages carry no request id. `net` recognises the `headers` message as the answer to the `getheaders` by
+the peer it comes from and by its content: the first header's parent is a block from the locator.
