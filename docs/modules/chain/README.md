@@ -14,19 +14,19 @@ to [block-sync](../block-sync/README.md).
 
 ## State
 
-| State                                                            | Store, table           |
-|------------------------------------------------------------------|------------------------|
-| UTXO set                                                         | `chainstate`, `coins`  |
-| Undo data per block                                              | `chainstate`, `undo`   |
-| Active chain by height: block hash, block time, median time past | `chainstate`, `active` |
-| Tip                                                              | `chainstate`, `meta`   |
-| Valid headers with height, cumulative chain work                 | `headers`, `headers`   |
-| Blocks                                                           | `blocks`, `blocks`     |
+| State                                                            | Table     |
+|------------------------------------------------------------------|-----------|
+| UTXO set                                                         | `coins`   |
+| Undo data per block                                              | `undo`    |
+| Active chain by height: block hash, block time, median time past | `active`  |
+| Tip                                                              | `meta`    |
+| Valid headers with height, cumulative chain work                 | `headers` |
+| Blocks                                                           | `blocks`  |
 
-Stores and tables: [storage.md](../../architecture/storage.md).
+All tables are in the `chain` store ([storage.md](../../architecture/storage.md)).
 
-`chain` also keeps every stored header entry and the active chain by height in memory. They are loaded from the stores
-at start, and every write updates the store first and then memory, so memory never gets ahead of the stores. Reads of
+`chain` also keeps every stored header entry and the active chain by height in memory. They are loaded from the store
+at start, and every write updates the store first and then memory, so memory never gets ahead of the store. Reads of
 headers and of the active chain are served from memory.
 
 ---
@@ -238,7 +238,5 @@ a failed store read or write or a panic, is a node failure, and the node stops.
 
 ```toml
 [chain]
-chainstate_cache_mib = 512 # RocksDB block cache of the chainstate store
-headers_cache_mib = 128    # RocksDB block cache of the headers store
-blocks_cache_mib = 128     # RocksDB block cache of the blocks store
+cache_mib = 768 # RocksDB block cache of the chain store
 ```

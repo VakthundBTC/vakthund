@@ -12,7 +12,7 @@ use bitcoin::{BlockHash, Network};
 use bitcoin_p2p_messages::Magic;
 use interfaces::net::{Blocks, Net, NetError, Peer, PeerId, PeerState};
 use interfaces::queue::MessageQueue;
-use store::{Store, StoreError, TableSpec};
+use store::{Store, StoreError, Table};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -97,7 +97,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
     ) -> Result<Self, Error> {
         let magic = Magic::try_from(network)?;
         let path = dir.join("net").join("peer-list");
-        let store = Store::open(&path, &[TableSpec::of::<PeerList>()])?;
+        let store = Store::open(&path, &[PeerList::SPEC], None)?;
         if config.clear_peer_list {
             for (address, _) in store.load_all::<PeerList>()? {
                 store.delete::<PeerList>(&address)?;
