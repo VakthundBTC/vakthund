@@ -29,9 +29,10 @@ flowchart LR
 `chain` calls no other module. `net` calls no other module; it only pushes header announcements into the `block-sync`
 queue.
 
-Queues are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the node stops. The
-node connects only to peers the operator chose and trusts, so a queue that fills up means something is wrong with them
-([queue](../modules/block-sync/state-machines.md#queue)).
+Queues between modules are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the
+node stops. The node connects only to peers the operator chose and trusts, so a queue that fills up means something is
+wrong with them ([queue](../modules/block-sync/state-machines.md#queue)). Queues inside a module are its own choice
+([chain](../modules/chain/README.md#execution)).
 
 ## Module boundaries
 

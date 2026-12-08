@@ -1,4 +1,5 @@
-//! Interface of `chain` (`docs/modules/chain/README.md`). Calls that write run one at a time.
+//! Interface of `chain` (`docs/modules/chain/README.md`). `connect_block` and `disconnect_tip` run
+//! one at a time; other calls may run concurrently.
 
 use std::fmt;
 use std::future::Future;

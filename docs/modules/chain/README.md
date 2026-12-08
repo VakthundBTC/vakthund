@@ -25,6 +25,10 @@ to [block-sync](../block-sync/README.md).
 
 Stores and tables: [storage.md](../../architecture/storage.md).
 
+`chain` also keeps every stored header entry and the active chain by height in memory. They are loaded from the stores
+at start, and every write updates the store first and then memory, so memory never gets ahead of the stores. Reads of
+headers and of the active chain are served from memory.
+
 ---
 
 ## Genesis
@@ -159,7 +163,8 @@ Rejections carry Bitcoin Core's reject reason (`high-hash`, `bad-diffbits`, `bad
 
 ## Interface
 
-Direct calls. In v0.1 the only caller is `block-sync`. Calls that write are executed one at a time.
+Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` are executed one at a time;
+other calls may run concurrently with each other and with them ([execution](#execution)).
 
 ### Headers
 
@@ -207,6 +212,25 @@ Direct calls. In v0.1 the only caller is `block-sync`. Calls that write are exec
 | `tip`            | —        | `{hash, height, chain_work}` of the tip block                                                                                                                                                                                                     |
 | `disconnect_tip` | —        | new tip. Removes the outputs the tip block created, restores the coins from its `undo` entry and moves the tip to its parent ([storage.md](../../architecture/storage.md#disconnecting-the-tip-block)). The genesis block cannot be disconnected. |
 | `coin`           | outpoint | the unspent output, or not found                                                                                                                                                                                                                  |
+
+---
+
+## Execution
+
+Calls are served by two worker pools. Each pool is a set of workers receiving requests from one unbounded queue.
+
+| Pool     | Calls                             | Workers |
+|----------|-----------------------------------|---------|
+| critical | `connect_block`, `disconnect_tip` | 1       |
+| ordinary | every other call                  | 1       |
+
+A call sends its request to the queue of its pool and awaits the answer. A worker is an async task. It runs each
+handler in the runtime's blocking thread pool, because store reads and writes and validation block, and it takes the
+next request only after the handler finishes. So the single critical worker runs `connect_block` and `disconnect_tip`
+one at a time. Handlers never send requests to a queue; they call internal functions directly.
+
+A rejection (`rejected`, `not_connected`, not found) is an answer to the caller. Any other failure of a handler, such as
+a failed store read or write or a panic, is a node failure, and the node stops.
 
 ---
 
