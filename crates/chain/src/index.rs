@@ -3,13 +3,12 @@
 
 use std::collections::HashMap;
 
-use bitcoin::BlockHash;
-use interfaces::chain::HeaderEntry;
+use bitcoin::{BlockHash, BlockHeight};
+use interfaces::chain::{HeaderEntry, Tip};
 use store::{Store, StoreError};
 
 use crate::tables::{Active, ActiveEntry, Headers};
 
-#[expect(dead_code, reason = "read by the handlers in the next steps")]
 pub struct Index {
     headers: HashMap<BlockHash, HeaderEntry>,
     /// Heights 0 to the tip with no gaps, so the position is the height.
@@ -25,5 +24,26 @@ impl Index {
             .map(|(_, entry)| entry)
             .collect();
         Ok(Self { headers, active })
+    }
+
+    pub fn header(&self, hash: &BlockHash) -> Option<&HeaderEntry> {
+        self.headers.get(hash)
+    }
+
+    /// The header at this height on the active chain.
+    pub fn header_at(&self, height: BlockHeight) -> Option<&HeaderEntry> {
+        let position = usize::try_from(height.to_u32()).ok()?;
+        self.header(&self.active.get(position)?.hash)
+    }
+
+    /// `None` only if the store is inconsistent: the genesis and its header are always there.
+    pub fn tip(&self) -> Option<Tip> {
+        let hash = self.active.last()?.hash;
+        let entry = self.header(&hash)?;
+        Some(Tip {
+            hash,
+            height: entry.height,
+            chain_work: entry.chain_work,
+        })
     }
 }

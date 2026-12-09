@@ -15,7 +15,6 @@ use crate::ChainConfig;
 use crate::index::Index;
 use crate::tables::{Active, ActiveEntry, Blocks, Coins, Headers, Meta, MetaKey, TipRecord, Undo};
 
-#[expect(dead_code, reason = "read by the handlers in the next steps")]
 pub struct State {
     pub store: Store,
     pub index: RwLock<Index>,
