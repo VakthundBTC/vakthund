@@ -1,12 +1,46 @@
 //! `chain` (`docs/modules/chain/README.md`).
 
 mod config;
-// `expect` is reported unfulfilled on these although it suppresses the warnings, so `allow`.
-#[allow(dead_code, reason = "used once the workers exist")]
+mod error;
+mod handle;
+mod handlers;
 mod index;
-#[allow(dead_code, reason = "used once the workers exist")]
+mod requests;
 mod state;
-#[allow(dead_code, reason = "used once the workers exist")]
 mod tables;
+mod workers;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use bitcoin::Network;
+use tokio::sync::mpsc;
 
 pub use config::ChainConfig;
+pub use error::Error;
+pub use handle::ChainHandle;
+pub use workers::Workers;
+
+use crate::state::State;
+
+/// Opens the `chain` store under `<dir>/chain/`. Calls on the handle are answered while
+/// [`Workers::run`] runs.
+pub fn open(
+    config: &ChainConfig,
+    network: Network,
+    dir: &Path,
+) -> Result<(ChainHandle, Workers), Error> {
+    let state = Arc::new(State::open(config, network, dir)?);
+    let (ordinary_sender, ordinary) = mpsc::unbounded_channel();
+    let (critical_sender, critical) = mpsc::unbounded_channel();
+    let handle = ChainHandle {
+        ordinary: ordinary_sender,
+        critical: critical_sender,
+    };
+    let workers = Workers {
+        state,
+        ordinary,
+        critical,
+    };
+    Ok((handle, workers))
+}

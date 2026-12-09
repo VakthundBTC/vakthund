@@ -9,6 +9,7 @@ use store::{Store, StoreError};
 
 use crate::tables::{Active, ActiveEntry, Headers};
 
+#[expect(dead_code, reason = "read by the handlers in the next steps")]
 pub struct Index {
     headers: HashMap<BlockHash, HeaderEntry>,
     /// Heights 0 to the tip with no gaps, so the position is the height.

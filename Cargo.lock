@@ -309,6 +309,8 @@ dependencies = [
  "interfaces",
  "serde",
  "store",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
