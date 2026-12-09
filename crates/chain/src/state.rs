@@ -12,10 +12,14 @@ use interfaces::chain::HeaderEntry;
 use store::{Store, StoreError, Table};
 
 use crate::ChainConfig;
+use crate::consensus::Consensus;
+use crate::error::Error;
 use crate::index::Index;
 use crate::tables::{Active, ActiveEntry, Blocks, Coins, Headers, Meta, MetaKey, TipRecord, Undo};
 
 pub struct State {
+    #[expect(dead_code, reason = "read by the header and block checks")]
+    pub consensus: Consensus,
     pub store: Store,
     pub index: RwLock<Index>,
 }
@@ -23,7 +27,8 @@ pub struct State {
 impl State {
     /// Opens the `chain` store under `<dir>/chain/` and loads the index. On the first start, when
     /// there is no tip yet, writes the genesis.
-    pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, StoreError> {
+    pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, Error> {
+        let consensus = Consensus::new(network).ok_or(Error::UnsupportedNetwork(network))?;
         let tables = [
             Coins::SPEC,
             Undo::SPEC,
@@ -37,7 +42,11 @@ impl State {
             write_genesis(&store, network)?;
         }
         let index = RwLock::new(Index::load(&store)?);
-        Ok(Self { store, index })
+        Ok(Self {
+            consensus,
+            store,
+            index,
+        })
     }
 }
 

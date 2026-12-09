@@ -1,6 +1,7 @@
 //! `chain` (`docs/modules/chain/README.md`).
 
 mod config;
+mod consensus;
 mod error;
 mod handle;
 mod handlers;

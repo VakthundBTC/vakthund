@@ -57,14 +57,13 @@ fn default_network() -> Network {
     Network::Bitcoin
 }
 
-/// Bitcoin Core `-chain` names, without testnet3 (`test`).
+/// Bitcoin Core `-chain` names, without testnet3 (`test`) and signet, which v0.1 does not support.
 fn deserialize_network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
     let name = String::deserialize(deserializer)?;
     match Network::from_core_arg(&name) {
-        Ok(Network::Testnet(TestnetVersion::V3)) | Err(_) => Err(D::Error::invalid_value(
-            Unexpected::Str(&name),
-            &"main, testnet4, signet or regtest",
-        )),
+        Ok(Network::Testnet(TestnetVersion::V3) | Network::Signet) | Err(_) => Err(
+            D::Error::invalid_value(Unexpected::Str(&name), &"main, testnet4 or regtest"),
+        ),
         Ok(network) => Ok(network),
     }
 }
