@@ -191,8 +191,9 @@ other calls may run concurrently with each other and with them ([execution](#exe
 2. Run the mutation checks of the [block validation](#blocks). If one fails: `rejected {mutated, reason}` and nothing
    is written.
 3. Run the other `CheckBlock` checks. If one fails: `rejected {consensus, reason}` and nothing is written.
-4. Store the block ([storage.md](../../architecture/storage.md#storing-a-block)). Storing a block that is already
-   stored writes nothing and returns `stored`.
+4. Store the block and set `has_block` in its header entry, in one batch
+   ([storage.md](../../architecture/storage.md#storing-a-block)). Storing a block that is already stored writes nothing
+   and returns `stored`.
 
 `connect_block`:
 

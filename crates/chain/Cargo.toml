@@ -6,4 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bitcoin = { workspace = true }
+interfaces = { workspace = true }
 serde = { workspace = true }
+store = { workspace = true }

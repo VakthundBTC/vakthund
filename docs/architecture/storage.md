@@ -41,7 +41,7 @@ to the same point: the last writes can be missing, but never a write without the
 | `undo`    | block hash | the coins the block spent (amount, scriptPubKey, height, coinbase flag), in input order | blob files          |
 | `active`  | height     | block hash, block time and median time past of the active chain at that height          | cache               |
 | `meta`    | `tip`      | block hash and height of the tip                                                        | cache               |
-| `headers` | block hash | header (80 bytes), height, cumulative chain work                                        | bloom filter, cache |
+| `headers` | block hash | header (80 bytes), height, cumulative chain work, has block                             | bloom filter, cache |
 | `blocks`  | block hash | block in consensus encoding, including witness data                                     | blob files          |
 
 The UTXO set and the tip are in one store, so a block is applied or reverted together with the tip move. Only valid
@@ -70,7 +70,7 @@ headers are stored.
 
 ### Storing a block
 
-- Write to `blocks` one by one
+- One batch per block: the block to `blocks` and `has block` set in its `headers` entry
 
 ### Connecting a block to the tip block
 
