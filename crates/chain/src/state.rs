@@ -2,6 +2,7 @@
 //! "Genesis").
 
 use std::path::Path;
+use std::sync::RwLock;
 
 use bitcoin::block::HeaderExt as _;
 use bitcoin::constants::genesis_block;
@@ -11,15 +12,17 @@ use interfaces::chain::HeaderEntry;
 use store::{Store, StoreError, Table};
 
 use crate::ChainConfig;
+use crate::index::Index;
 use crate::tables::{Active, ActiveEntry, Blocks, Coins, Headers, Meta, MetaKey, TipRecord, Undo};
 
 pub struct State {
     pub store: Store,
+    pub index: RwLock<Index>,
 }
 
 impl State {
-    /// Opens the `chain` store under `<dir>/chain/`. On the first start, when there is no tip yet,
-    /// writes the genesis.
+    /// Opens the `chain` store under `<dir>/chain/` and loads the index. On the first start, when
+    /// there is no tip yet, writes the genesis.
     pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, StoreError> {
         let tables = [
             Coins::SPEC,
@@ -33,7 +36,8 @@ impl State {
         if store.get::<Meta>(&MetaKey::Tip)?.is_none() {
             write_genesis(&store, network)?;
         }
-        Ok(Self { store })
+        let index = RwLock::new(Index::load(&store)?);
+        Ok(Self { store, index })
     }
 }
 
