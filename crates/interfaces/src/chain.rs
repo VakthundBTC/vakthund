@@ -1,4 +1,5 @@
-//! Interface of `chain` (`docs/modules/chain/README.md`). Calls that write run one at a time.
+//! Interface of `chain` (`docs/modules/chain/README.md`). `connect_block` and `disconnect_tip` run
+//! one at a time; other calls may run concurrently.
 
 use std::fmt;
 use std::future::Future;
@@ -70,9 +71,13 @@ pub enum ChainError {
     /// The store engine failed; the message is the engine's error.
     #[error("storage failure: {0}")]
     Storage(String),
+    /// `chain` no longer answers: a handler failed or the workers stopped.
+    #[error("chain stopped")]
+    Stopped,
 }
 
-/// Every call can also return `Storage`. Every other error is a rejection that writes nothing.
+/// Every call can also return `Storage` or `Stopped`, both node failures. Every other error is a
+/// rejection that writes nothing.
 pub trait Chain: Send + Sync {
     /// Headers in chain order, each extending the previous. Writes nothing.
     ///

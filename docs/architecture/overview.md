@@ -29,9 +29,10 @@ flowchart LR
 `chain` calls no other module. `net` calls no other module; it only pushes header announcements into the `block-sync`
 queue.
 
-Queues are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the node stops. The
-node connects only to peers the operator chose and trusts, so a queue that fills up means something is wrong with them
-([queue](../modules/block-sync/state-machines.md#queue)).
+Queues between modules are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the
+node stops. The node connects only to peers the operator chose and trusts, so a queue that fills up means something is
+wrong with them ([queue](../modules/block-sync/state-machines.md#queue)). Queues inside a module are its own choice
+([chain](../modules/chain/README.md#execution)).
 
 ## Module boundaries
 
@@ -64,7 +65,7 @@ One TOML file. Top-level keys apply to every module; each module reads its own
 table ([net](../modules/net/README.md#configuration), [chain](../modules/chain/README.md#configuration), [block-sync](../modules/block-sync/README.md#configuration)).
 
 ```toml
-network = "main"               # main | testnet4 | signet | regtest
+network = "main"               # main | testnet4 | regtest; signet is not supported in v0.1
 datadir = "/path/to/datadir"   # required, an absolute path; stores live under <datadir>/<network>/
 ```
 

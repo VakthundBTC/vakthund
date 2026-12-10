@@ -14,16 +14,20 @@ to [block-sync](../block-sync/README.md).
 
 ## State
 
-| State                                                            | Store, table           |
-|------------------------------------------------------------------|------------------------|
-| UTXO set                                                         | `chainstate`, `coins`  |
-| Undo data per block                                              | `chainstate`, `undo`   |
-| Active chain by height: block hash, block time, median time past | `chainstate`, `active` |
-| Tip                                                              | `chainstate`, `meta`   |
-| Valid headers with height, cumulative chain work                 | `headers`, `headers`   |
-| Blocks                                                           | `blocks`, `blocks`     |
+| State                                                            | Table     |
+|------------------------------------------------------------------|-----------|
+| UTXO set                                                         | `coins`   |
+| Undo data per block                                              | `undo`    |
+| Active chain by height: block hash, block time, median time past | `active`  |
+| Tip                                                              | `meta`    |
+| Valid headers with height, cumulative chain work                 | `headers` |
+| Blocks                                                           | `blocks`  |
 
-Stores and tables: [storage.md](../../architecture/storage.md).
+All tables are in the `chain` store ([storage.md](../../architecture/storage.md)).
+
+`chain` also keeps every stored header entry and the active chain by height in memory. They are loaded from the store
+at start, and every write updates the store first and then memory, so memory never gets ahead of the store. Reads of
+headers and of the active chain are served from memory.
 
 ---
 
@@ -36,8 +40,8 @@ height 0. The genesis coinbase output is not added to the UTXO set, as in Bitcoi
 
 ## Validation
 
-Consensus rules are the ones active at the height of the header or block on the network in use (main, testnet4, signet,
-regtest). The `chain` module validates headers and blocks with the constants of the
+Consensus rules are the ones active at the height of the header or block on the network in use (main, testnet4,
+regtest; signet is not supported in v0.1). The `chain` module validates headers and blocks with the constants of the
 [consensus parameters](#consensus-parameters) table below. From rust-bitcoin's network parameters `chain` takes only
 the proof-of-work parameters: proof-of-work limit, target spacing, target timespan, the min-difficulty flag and the
 no-retargeting flag.
@@ -46,24 +50,16 @@ no-retargeting flag.
 
 Values as in Bitcoin Core `kernel/chainparams.cpp`. A rule "from height h" is active for blocks at height h and above.
 
-| Constant                               | main                                                                            | testnet4 | signet    | regtest |
-|----------------------------------------|---------------------------------------------------------------------------------|----------|-----------|---------|
-| BIP34 height (height in coinbase)      | 227931, hash `000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8` | 1        | 1         | 1       |
-| BIP66 height (strict DER)              | 363725                                                                          | 1        | 1         | 1       |
-| BIP65 height (CHECKLOCKTIMEVERIFY)     | 388381                                                                          | 1        | 1         | 1       |
-| CSV height (BIP68, BIP112, BIP113)     | 419328                                                                          | 1        | 1         | 1       |
-| SegWit height (BIP141, BIP143, BIP147) | 481824                                                                          | 1        | 1         | 0       |
-| Subsidy halving interval, blocks       | 210000                                                                          | 210000   | 210000    | 150     |
-| Coinbase maturity, blocks              | 100                                                                             | 100      | 100       | 100     |
-| BIP94 enforced (testnet4 rules)        | no                                                                              | yes      | no        | no      |
-| Signet block signature (BIP325)        | no                                                                              | no       | yes       | no      |
-| Signet challenge                       | —                                                                               | —        | see below | —       |
-
-Signet challenge (default signet), hex:
-
-```
-512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae
-```
+| Constant                               | main                                                                            | testnet4 | regtest |
+|----------------------------------------|---------------------------------------------------------------------------------|----------|---------|
+| BIP34 height (height in coinbase)      | 227931, hash `000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8` | 1        | 1       |
+| BIP66 height (strict DER)              | 363725                                                                          | 1        | 1       |
+| BIP65 height (CHECKLOCKTIMEVERIFY)     | 388381                                                                          | 1        | 1       |
+| CSV height (BIP68, BIP112, BIP113)     | 419328                                                                          | 1        | 1       |
+| SegWit height (BIP141, BIP143, BIP147) | 481824                                                                          | 1        | 0       |
+| Subsidy halving interval, blocks       | 210000                                                                          | 210000   | 150     |
+| Coinbase maturity, blocks              | 100                                                                             | 100      | 100     |
+| BIP94 enforced (testnet4 rules)        | no                                                                              | yes      | no      |
 
 Script verification flags of a block, as Bitcoin Core's `GetBlockScriptFlags`:
 
@@ -134,9 +130,13 @@ header:
 The other checks correspond to Bitcoin Core's `CheckBlock`. A failure means the block is invalid by consensus:
 
 - size and weight limits, exactly one coinbase at position 0, `CheckTransaction` for every transaction, legacy sigop
-  limit;
-- signet only: the coinbase witness commitment carries a solution to the signet challenge of the
-  [consensus parameters](#consensus-parameters) (BIP325, `bad-signet-blksig`).
+  limit.
+
+rust-bitcoin's block decoder already enforces the weight limit and every `CheckTransaction` rule except non-empty
+inputs, so `chain` runs only the rest. A block that breaks one of those rules never reaches `chain`: `net` cannot decode
+the `block` message and disconnects the peer ([net](../net/README.md)). Unlike Bitcoin Core, the block is therefore not
+marked invalid, and `block-sync` keeps requesting it from other peers. Such a block needs a header with valid proof of
+work, so only a miner can produce one; v0.1 accepts this gap.
 
 #### Check with context
 
@@ -159,7 +159,8 @@ Rejections carry Bitcoin Core's reject reason (`high-hash`, `bad-diffbits`, `bad
 
 ## Interface
 
-Direct calls. In v0.1 the only caller is `block-sync`. Calls that write are executed one at a time.
+Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` are executed one at a time;
+other calls may run concurrently with each other and with them ([execution](#execution)).
 
 ### Headers
 
@@ -186,8 +187,9 @@ Direct calls. In v0.1 the only caller is `block-sync`. Calls that write are exec
 2. Run the mutation checks of the [block validation](#blocks). If one fails: `rejected {mutated, reason}` and nothing
    is written.
 3. Run the other `CheckBlock` checks. If one fails: `rejected {consensus, reason}` and nothing is written.
-4. Store the block ([storage.md](../../architecture/storage.md#storing-a-block)). Storing a block that is already
-   stored writes nothing and returns `stored`.
+4. Store the block and set `has_block` in its header entry, in one batch
+   ([storage.md](../../architecture/storage.md#storing-a-block)). Storing a block that is already stored writes nothing
+   and returns `stored`.
 
 `connect_block`:
 
@@ -210,11 +212,28 @@ Direct calls. In v0.1 the only caller is `block-sync`. Calls that write are exec
 
 ---
 
+## Execution
+
+Calls are served by two worker pools. Each pool is a set of workers receiving requests from one unbounded queue.
+
+| Pool     | Calls                             | Workers |
+|----------|-----------------------------------|---------|
+| critical | `connect_block`, `disconnect_tip` | 1       |
+| ordinary | every other call                  | 1       |
+
+A call sends its request to the queue of its pool and awaits the answer. A worker is an async task. It runs each
+handler in the runtime's blocking thread pool, because store reads and writes and validation block, and it takes the
+next request only after the handler finishes. So the single critical worker runs `connect_block` and `disconnect_tip`
+one at a time. Handlers never send requests to a queue; they call internal functions directly.
+
+A rejection (`rejected`, `not_connected`, not found) is an answer to the caller. Any other failure of a handler, such as
+a failed store read or write or a panic, is a node failure, and the node stops.
+
+---
+
 ## Configuration
 
 ```toml
 [chain]
-chainstate_cache_mib = 512 # RocksDB block cache of the chainstate store
-headers_cache_mib = 128    # RocksDB block cache of the headers store
-blocks_cache_mib = 128     # RocksDB block cache of the blocks store
+cache_mib = 768 # RocksDB block cache of the chain store
 ```
