@@ -26,6 +26,11 @@ impl Index {
         Ok(Self { headers, active })
     }
 
+    /// Only after the entry is written to the store.
+    pub fn insert_header(&mut self, hash: BlockHash, entry: HeaderEntry) {
+        self.headers.insert(hash, entry);
+    }
+
     pub fn header(&self, hash: &BlockHash) -> Option<&HeaderEntry> {
         self.headers.get(hash)
     }
