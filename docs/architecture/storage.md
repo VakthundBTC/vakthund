@@ -85,10 +85,10 @@ Check the block is already in `blocks`. The `chain` writes one batch:
 
 `chain` writes one batch:
 
-1. remove outputs created by the block from `coins`;
-2. save outputs from block's `undo` to `coins`;
-3. remove `undo` entry;
-4. remove height record from `active`;
-5. set `meta.tip` = its parent hash and height.
+1. for each transaction, last to first: remove the outputs it created from `coins`, then save the coins its inputs
+   spent from the block's `undo`. In this order an output created and spent in the same block ends up removed;
+2. remove `undo` entry;
+3. remove height record from `active`;
+4. set `meta.tip` = its parent hash and height.
 
 The disconnected block stays in `blocks`.

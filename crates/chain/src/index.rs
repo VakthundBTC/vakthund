@@ -31,6 +31,11 @@ impl Index {
         self.headers.insert(hash, entry);
     }
 
+    /// Only after the tip's `active` record is removed from the store.
+    pub fn pop_active(&mut self) {
+        self.active.pop();
+    }
+
     pub fn header(&self, hash: &BlockHash) -> Option<&HeaderEntry> {
         self.headers.get(hash)
     }
