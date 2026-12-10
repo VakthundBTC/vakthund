@@ -132,6 +132,12 @@ The other checks correspond to Bitcoin Core's `CheckBlock`. A failure means the 
 - size and weight limits, exactly one coinbase at position 0, `CheckTransaction` for every transaction, legacy sigop
   limit.
 
+rust-bitcoin's block decoder already enforces the weight limit and every `CheckTransaction` rule except non-empty
+inputs, so `chain` runs only the rest. A block that breaks one of those rules never reaches `chain`: `net` cannot decode
+the `block` message and disconnects the peer ([net](../net/README.md)). Unlike Bitcoin Core, the block is therefore not
+marked invalid, and `block-sync` keeps requesting it from other peers. Such a block needs a header with valid proof of
+work, so only a miner can produce one; v0.1 accepts this gap.
+
 #### Check with context
 
 As Bitcoin Core's `ContextualCheckBlock` and `ConnectBlock` we check the block against the active chain and the UTXO
