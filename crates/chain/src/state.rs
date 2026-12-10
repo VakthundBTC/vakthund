@@ -18,7 +18,6 @@ use crate::index::Index;
 use crate::tables::{Active, ActiveEntry, Blocks, Coins, Headers, Meta, MetaKey, TipRecord, Undo};
 
 pub struct State {
-    #[expect(dead_code, reason = "read by the header and block checks")]
     pub consensus: Consensus,
     pub store: Store,
     pub index: RwLock<Index>,

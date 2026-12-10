@@ -3,7 +3,7 @@
 use bitcoin::network::Params;
 use bitcoin::{BlockHash, BlockHeight, Network, TestnetVersion};
 
-#[expect(dead_code, reason = "read by the header and block checks")]
+#[expect(dead_code, reason = "the rest is read by the block checks")]
 pub struct Consensus {
     /// Only the proof-of-work fields are used: the limit, spacing, timespan, min-difficulty and
     /// no-retargeting flags. The other constants are the fields below.

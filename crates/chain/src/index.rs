@@ -30,6 +30,13 @@ impl Index {
         self.headers.get(hash)
     }
 
+    pub fn is_active(&self, hash: BlockHash, height: BlockHeight) -> bool {
+        usize::try_from(height.to_u32())
+            .ok()
+            .and_then(|position| self.active.get(position))
+            .is_some_and(|entry| entry.hash == hash)
+    }
+
     /// The header at this height on the active chain.
     pub fn header_at(&self, height: BlockHeight) -> Option<&HeaderEntry> {
         let position = usize::try_from(height.to_u32()).ok()?;
