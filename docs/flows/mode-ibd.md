@@ -23,7 +23,7 @@ from what is stored.
 1. `block-sync` calls `net.get_headers` for the sync peer with the last header downloaded so far, if any, followed by a
    full locator of the active chain ([block locator](mode-standard.md#block-locator)). The parent of the first header in
    the answer is where the peer's chain leaves ours.
-2. It validates each answer with `chain.validate_headers` and stores it with `chain.store_headers`, then calls
+2. It validates and stores each answer with `chain.store_headers`, without `min_chain_work`, then calls
    `net.get_headers` again with the last header received.
 3. It continues until an answer has fewer than 2000 headers: the peer has no more.
 4. If the chain work of the last header is above `minimum_chain_work`, the blocks are downloaded. Otherwise the sync
@@ -44,15 +44,13 @@ sequenceDiagram
         N -) P: getheaders
         P -) N: headers
         N -->> BS: headers
-        BS ->> C: chain.validate_headers(headers)
-        C -->> BS: ok {last_chain_work}
         BS ->> C: chain.store_headers(headers)
-        C -->> BS: ok
+        C -->> BS: ok {last_chain_work}
     end
     Note over BS: chain work above minimum_chain_work — download the blocks,<br/>otherwise choose another sync peer
 ```
 
-Invalid headers (`validate_headers` rejected or `not_connected`) are a permanent failure of the sync peer; the headers
+Invalid headers (`store_headers` rejected or `not_connected`) are a permanent failure of the sync peer; the headers
 stored before them stay.
 
 ## Downloading blocks
