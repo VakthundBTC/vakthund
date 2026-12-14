@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use interfaces::chain::{Chain, Tip};
+use interfaces::chain::Chain;
 use interfaces::net::Net;
 use interfaces::queue::RoutedMessage;
 
@@ -15,7 +15,7 @@ use crate::reorg::ReorgMachine;
 use crate::standard::StandardMachine;
 
 pub enum Mode {
-    Ibd(Tip),
+    Ibd,
     Standard,
     Reorg(Fork),
 }
@@ -96,12 +96,12 @@ pub enum Machine<N, C> {
 
 impl<N: Net, C: Chain> Machine<N, C> {
     /// The machine of the mode, in its first state.
-    pub fn new(mode: Mode, cx: BlockSync<N, C>) -> Self {
-        match mode {
-            Mode::Ibd(tip) => Self::Ibd(IbdMachine::new(cx, tip)),
+    pub async fn new(mode: Mode, cx: BlockSync<N, C>) -> Result<Self, Error> {
+        Ok(match mode {
+            Mode::Ibd => Self::Ibd(IbdMachine::new(cx).await?),
             Mode::Standard => Self::Standard(StandardMachine::new(cx)),
             Mode::Reorg(fork) => Self::Reorg(ReorgMachine::new(cx, fork)),
-        }
+        })
     }
 
     pub async fn step(&mut self) -> Result<Outcome<Transition>, Error> {

@@ -49,14 +49,14 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
     /// block or below `minimum_chain_work`, standard mode otherwise.
     async fn init_machine(self) -> Result<Machine<N, C>, Error> {
         let tip = self.chain.tip().await?;
-        let mode = if tip.height == BlockHeight::ZERO
-            || tip.chain_work < self.settings.minimum_chain_work
-        {
-            Mode::Ibd(tip)
-        } else {
-            Mode::Standard
-        };
-        Ok(Machine::new(mode, self))
+
+        let mut mode = Mode::Standard;
+
+        if tip.height == BlockHeight::ZERO || tip.chain_work < self.settings.minimum_chain_work {
+            mode = Mode::Ibd;
+        }
+
+        Machine::new(mode, self).await
     }
 
     /// One step of the current machine per pass, and the next announcement while it waits;
@@ -72,7 +72,9 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
                     machine.set_input(Input::Announcement(message));
                 }
                 Outcome::Wait(Until::Delay(delay)) => tokio::time::sleep(delay).await,
-                Outcome::ModeChange(mode) => machine = Machine::new(mode, machine.into_context()),
+                Outcome::ModeChange(mode) => {
+                    machine = Machine::new(mode, machine.into_context()).await?
+                }
             }
         }
     }

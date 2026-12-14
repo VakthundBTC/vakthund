@@ -74,14 +74,16 @@ pub struct IbdMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> IbdMachine<N, C> {
-    pub fn new(cx: BlockSync<N, C>, tip: Tip) -> Self {
-        Self {
+    pub async fn new(cx: BlockSync<N, C>) -> Result<Self, Error> {
+        let tip = cx.chain.tip().await?;
+
+        Ok(Self {
             cx,
             state: State::ChoosePeer,
             failures: HashMap::new(),
             candidate: tip.into(),
             sync_peer: None,
-        }
+        })
     }
 
     pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
@@ -119,47 +121,49 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         }
     }
 
-    async fn locate_headers(&mut self) -> Result<Outcome<Event>, Error> {
-        let peer = self.sync_peer.ok_or(Error::MissingData {
+    fn peer(&self) -> Result<PeerId, Error> {
+        self.sync_peer.ok_or(Error::MissingData {
             machine: Self::NAME,
             data: "sync peer",
-        })?;
+        })
+    }
+
+    async fn locate_headers(&mut self) -> Result<Outcome<Event>, Error> {
         let mut locator: Vec<BlockHash> =
             self.candidate.headers.last().copied().into_iter().collect();
         locator.extend(self.cx.full_locator().await?);
 
-        let Some(headers) = self.cx.get_headers(peer, locator, ZERO_HASH).await else {
+        let Some(headers) = self.cx.get_headers(self.peer()?, locator, ZERO_HASH).await else {
             return Ok(self.fail(Failure::Temporary(Instant::now())));
         };
+
         if let Some(first) = headers.first() {
             self.leave_at(first.prev_blockhash).await?;
         }
+
         self.add_headers(headers).await
     }
 
     async fn headers_download(&mut self) -> Result<Outcome<Event>, Error> {
-        let peer = self.sync_peer.ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "sync peer",
-        })?;
-
         let last = self
             .candidate
             .headers
             .last()
             .copied()
             .unwrap_or(self.candidate.base);
-        let Some(headers) = self.cx.get_headers(peer, vec![last], ZERO_HASH).await else {
+
+        let Some(headers) = self
+            .cx
+            .get_headers(self.peer()?, vec![last], ZERO_HASH)
+            .await
+        else {
             return Ok(self.fail(Failure::Temporary(Instant::now())));
         };
+
         self.add_headers(headers).await
     }
 
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
-        let peer = self.sync_peer.ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "sync peer",
-        })?;
         let connected = self.connected().await?;
         // The next blocks after the tip, up to `blocks_per_request` of them missing.
         let mut batch = Vec::new();
@@ -180,7 +184,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         }
 
         if !batch.is_empty() {
-            let Some(blocks) = self.cx.get_blocks(peer, batch).await else {
+            let Some(blocks) = self.cx.get_blocks(self.peer()?, batch).await else {
                 return Ok(self.fail(Failure::Temporary(Instant::now())));
             };
             for block in blocks {
@@ -221,38 +225,52 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         let Some(entry) = self.cx.chain.header(parent).await? else {
             return Ok(());
         };
-        let active = self.cx.is_active(&entry).await?;
-        if active {
+
+        // Does parent belong to our active chain?
+        if self.cx.is_active(&entry).await? {
+            // Yes, then – change candidate
             self.candidate = Candidate {
                 base: parent,
                 base_height: entry.height,
                 headers: Vec::new(),
                 chain_work: entry.chain_work,
             };
-        } else if let Some(index) = self
+
+            return Ok(());
+        }
+
+        // Is parent in candidate headers?
+        if let Some(index) = self
             .candidate
             .headers
             .iter()
             .position(|hash| *hash == parent)
         {
+            // Yes, then – keep only headers up to and including the parent
             self.candidate.headers.truncate(index + 1);
             self.candidate.chain_work = entry.chain_work;
-        } else {
-            // On a side chain that is neither: the candidate is the parent's own fork.
-            let fork = self.cx.fork(parent).await?;
-            let base = self
-                .cx
-                .chain
-                .header(fork.lca)
-                .await?
-                .ok_or(ChainError::UnknownHeader)?;
-            self.candidate = Candidate {
-                base: fork.lca,
-                base_height: base.height,
-                headers: fork.blocks,
-                chain_work: entry.chain_work,
-            };
+            return Ok(());
         }
+
+        // On a side chain that is neither: the candidate is the parent's own fork.
+        let fork = self.cx.fork(parent).await?;
+
+        // Get LCA header by block hash
+        let base = self
+            .cx
+            .chain
+            .header(fork.lca)
+            .await?
+            .ok_or(ChainError::UnknownHeader)?;
+
+        // This LCA becomes candidate's best, and its headers are lca+1 … parent.
+        self.candidate = Candidate {
+            base: fork.lca,
+            base_height: base.height,
+            headers: fork.blocks,
+            chain_work: entry.chain_work,
+        };
+
         Ok(())
     }
 
