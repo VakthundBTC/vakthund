@@ -96,29 +96,40 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
 
     /// A peer without a failure first, then the one whose temporary failure is the oldest.
     async fn choose_peer(&mut self) -> Result<Outcome<Event>, Error> {
-        let peers = self.cx.net.get_peers(Some(PeerState::Connected)).await?;
-        let chosen = peers
+        let peers = self
+            .cx
+            .net
+            .get_peers(
+                Some(PeerState::Connected),
+                Some(ServiceFlags::NETWORK | ServiceFlags::WITNESS),
+            )
+            .await?;
+
+        // Find the first peer with no known fails
+        let chosen_active_index = peers
             .iter()
-            .filter(|peer| {
-                peer.features.as_ref().is_some_and(|features| {
-                    features.services.has(ServiceFlags::NETWORK)
-                        && features.services.has(ServiceFlags::WITNESS)
-                })
-            })
-            .filter_map(|peer| match self.failures.get(&peer.id) {
-                None => Some((None, peer.id)),
-                Some(Failure::Temporary(time)) => Some((Some(*time), peer.id)),
-                Some(Failure::Permanent) => None,
-            })
-            .min_by_key(|(failed, _)| *failed)
-            .map(|(_, id)| id);
-        match chosen {
-            Some(id) => {
-                self.sync_peer = Some(id);
-                Ok(Outcome::Event(Event::PeerChosen))
-            }
-            None => Ok(Outcome::Wait(Until::Delay(PEER_WAIT))),
+            .position(|peer| !self.failures.contains_key(&peer.id));
+
+        if let Some(index) = chosen_active_index {
+            self.sync_peer = Some(peers[index].id);
+            return Ok(Outcome::Event(Event::PeerChosen));
         }
+
+        // Find the first peer with latest failure time
+        let chosen_temporary_failed = peers
+            .iter()
+            .filter_map(|peer| match self.failures.get(&peer.id) {
+                Some(Failure::Temporary(time)) => Some((*time, peer.id)),
+                _ => None,
+            })
+            .min_by_key(|(time, _)| *time);
+
+        if let Some((_, peer_id)) = chosen_temporary_failed {
+            self.sync_peer = Some(peer_id);
+            return Ok(Outcome::Event(Event::PeerChosen));
+        }
+
+        Ok(Outcome::Wait(Until::Delay(PEER_WAIT)))
     }
 
     fn peer(&self) -> Result<PeerId, Error> {

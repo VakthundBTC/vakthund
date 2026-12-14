@@ -8,9 +8,9 @@ states and their failure handling are specified in the
 
 ## Choosing the sync peer
 
-`block-sync` calls `net.get_peers(connected)` and takes the peers whose features include `NODE_NETWORK` and
-`NODE_WITNESS` and that have not failed permanently. It prefers a peer that has not failed; otherwise it takes the one
-whose temporary failure is the oldest. If there is none, it waits a second and looks again.
+`block-sync` calls `net.get_peers(connected, NODE_NETWORK and NODE_WITNESS)`: the connected peers whose features
+include both services. It takes those that have not failed permanently. It prefers a peer that has not failed.
+Otherwise it takes the one whose temporary failure is the oldest. If there is none, it waits a second and looks again.
 
 A peer fails permanently when it sends invalid headers, a mutated block or a block invalid by consensus, and is never
 chosen again during this IBD. Every other failure is temporary: a request failed `sync_peer_attempts` times, or the peer
@@ -36,8 +36,8 @@ sequenceDiagram
     participant N as net
     participant P as sync peer
     participant C as chain
-    BS ->> N: net.get_peers(connected)
-    N -->> BS: connected peers
+    BS ->> N: net.get_peers(connected, NODE_NETWORK and NODE_WITNESS)
+    N -->> BS: connected peers with both services
     Note over BS: choose the sync peer
     loop until an answer has fewer than 2000 headers
         BS ->> N: net.get_headers(sync peer, locator)

@@ -72,8 +72,8 @@ announces with `inv` when it has more than 8 blocks to announce or does not yet 
 ## Pings
 
 Every 30 seconds `net` sends a `ping` with a random 64-bit nonce to each connected peer (BIP31). `net` responds to every
-`ping` with a `pong` carrying the same nonce. Only a `pong` whose nonce matches the last `ping` counts as an answer. If no
-matching `pong` arrives for 20 minutes (Bitcoin Core's `TIMEOUT_INTERVAL`), `net` disconnects the peer, its state
+`ping` with a `pong` carrying the same nonce. Only a `pong` whose nonce matches the last `ping` counts as an answer. If
+no matching `pong` arrives for 20 minutes (Bitcoin Core's `TIMEOUT_INTERVAL`), `net` disconnects the peer, its state
 becomes `known`, and `net` [reconnects](#peers) after `reconnect_delay_secs`.
 
 ---
@@ -154,9 +154,10 @@ start-up.
 Direct calls. In v0.1 the callers are `block-sync` and, for `stop`, the node. Every call that takes a peer id, except
 `get_peer`, fails for an unknown one.
 
-### get_peers(state?)
+### get_peers(state?, features?)
 
-Returns known peers: `peer-list` rows with their in-memory fields
+Returns known peers: `peer-list` rows with their in-memory fields. With `state`, only the peers in that state; with
+`features`, only the peers whose features include all of the given services.
 
 ### get_peer(id)
 
