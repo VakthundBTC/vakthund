@@ -52,7 +52,7 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         let mode = if tip.height == BlockHeight::ZERO
             || tip.chain_work < self.settings.minimum_chain_work
         {
-            Mode::Ibd
+            Mode::Ibd(tip)
         } else {
             Mode::Standard
         };

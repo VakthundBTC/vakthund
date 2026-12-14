@@ -7,7 +7,7 @@ use bitcoin::block::Header;
 use bitcoin::pow::Work;
 use bitcoin::{BlockHash, BlockHeight};
 use bitcoin_p2p_messages::ServiceFlags;
-use interfaces::chain::{Chain, ChainError};
+use interfaces::chain::{Chain, ChainError, Tip};
 use interfaces::net::{Net, PeerId, PeerState};
 
 use crate::block_sync::BlockSync;
@@ -53,22 +53,33 @@ struct Candidate {
     chain_work: Work,
 }
 
+impl From<Tip> for Candidate {
+    fn from(tip: Tip) -> Self {
+        Candidate {
+            base: tip.hash,
+            base_height: tip.height,
+            headers: Vec::new(),
+            chain_work: tip.chain_work,
+        }
+    }
+}
+
 pub struct IbdMachine<N, C> {
     cx: BlockSync<N, C>,
     state: State,
+    candidate: Candidate,
     /// Kept for the whole IBD.
     failures: HashMap<PeerId, Failure>,
-    candidate: Option<Candidate>,
     sync_peer: Option<PeerId>,
 }
 
 impl<N: Net, C: Chain> IbdMachine<N, C> {
-    pub fn new(cx: BlockSync<N, C>) -> Self {
+    pub fn new(cx: BlockSync<N, C>, tip: Tip) -> Self {
         Self {
             cx,
             state: State::ChoosePeer,
             failures: HashMap::new(),
-            candidate: None,
+            candidate: tip.into(),
             sync_peer: None,
         }
     }
@@ -113,20 +124,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             machine: Self::NAME,
             data: "sync peer",
         })?;
-        if self.candidate.is_none() {
-            let tip = self.cx.chain.tip().await?;
-            self.candidate = Some(Candidate {
-                base: tip.hash,
-                base_height: tip.height,
-                headers: Vec::new(),
-                chain_work: tip.chain_work,
-            });
-        }
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-        let mut locator: Vec<BlockHash> = candidate.headers.last().copied().into_iter().collect();
+        let mut locator: Vec<BlockHash> =
+            self.candidate.headers.last().copied().into_iter().collect();
         locator.extend(self.cx.full_locator().await?);
 
         let Some(headers) = self.cx.get_headers(peer, locator, ZERO_HASH).await else {
@@ -143,11 +142,13 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             machine: Self::NAME,
             data: "sync peer",
         })?;
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-        let last = candidate.headers.last().copied().unwrap_or(candidate.base);
+
+        let last = self
+            .candidate
+            .headers
+            .last()
+            .copied()
+            .unwrap_or(self.candidate.base);
         let Some(headers) = self.cx.get_headers(peer, vec![last], ZERO_HASH).await else {
             return Ok(self.fail(Failure::Temporary(Instant::now())));
         };
@@ -160,16 +161,11 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             data: "sync peer",
         })?;
         let connected = self.connected().await?;
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-
         // The next blocks after the tip, up to `blocks_per_request` of them missing.
         let mut batch = Vec::new();
         let mut end = connected;
         while batch.len() < self.cx.settings.blocks_per_request
-            && let Some(&hash) = candidate.headers.get(end)
+            && let Some(&hash) = self.candidate.headers.get(end)
         {
             end += 1;
             let entry = self
@@ -198,11 +194,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             }
         }
 
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-        for &hash in candidate
+        for &hash in self
+            .candidate
             .headers
             .iter()
             .skip(connected)
@@ -214,7 +207,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if end < candidate.headers.len() {
+        if end < self.candidate.headers.len() {
             Ok(Outcome::Event(Event::MoreBlocks))
         } else {
             Ok(Outcome::ModeChange(Mode::Standard))
@@ -229,20 +222,21 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             return Ok(());
         };
         let active = self.cx.is_active(&entry).await?;
-        let candidate = self.candidate.as_mut().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
         if active {
-            *candidate = Candidate {
+            self.candidate = Candidate {
                 base: parent,
                 base_height: entry.height,
                 headers: Vec::new(),
                 chain_work: entry.chain_work,
             };
-        } else if let Some(index) = candidate.headers.iter().position(|hash| *hash == parent) {
-            candidate.headers.truncate(index + 1);
-            candidate.chain_work = entry.chain_work;
+        } else if let Some(index) = self
+            .candidate
+            .headers
+            .iter()
+            .position(|hash| *hash == parent)
+        {
+            self.candidate.headers.truncate(index + 1);
+            self.candidate.chain_work = entry.chain_work;
         } else {
             // On a side chain that is neither: the candidate is the parent's own fork.
             let fork = self.cx.fork(parent).await?;
@@ -252,7 +246,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 .header(fork.lca)
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
-            *candidate = Candidate {
+            self.candidate = Candidate {
                 base: fork.lca,
                 base_height: base.height,
                 headers: fork.blocks,
@@ -267,57 +261,50 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         let full = headers.len() == MAX_HEADERS;
         if !headers.is_empty() {
             let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
-            let validated = match self.cx.chain.validate_headers(headers.clone()).await {
+
+            let validated = match self.cx.chain.store_headers(headers.clone(), None).await {
                 Ok(validated) => validated,
                 Err(ChainError::InvalidHeader { .. } | ChainError::NotConnected) => {
                     return Ok(self.fail(Failure::Permanent));
                 }
                 Err(error) => return Err(error.into()),
             };
-            self.cx.chain.store_headers(headers).await?;
-            let candidate = self.candidate.as_mut().ok_or(Error::MissingData {
-                machine: Self::NAME,
-                data: "candidate",
-            })?;
-            candidate.headers.extend(hashes);
-            candidate.chain_work = validated.last_chain_work;
+
+            self.candidate.headers.extend(hashes);
+            self.candidate.chain_work = validated.last_chain_work;
         }
+
         if full {
             return Ok(Outcome::Event(Event::MoreHeaders));
         }
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-        if candidate.chain_work > self.cx.settings.minimum_chain_work {
-            Ok(Outcome::Event(Event::HeadersDone))
-        } else {
+
+        if self.candidate.chain_work <= self.cx.settings.minimum_chain_work {
             // The sync peer is behind.
-            Ok(self.fail(Failure::Temporary(Instant::now())))
+            return Ok(self.fail(Failure::Temporary(Instant::now())));
         }
+
+        Ok(Outcome::Event(Event::HeadersDone))
     }
 
     /// How many of the candidate's headers are connected. A tip on a fork the candidate leaves
     /// is disconnected down to the base first.
-    async fn connected(&mut self) -> Result<usize, Error> {
-        let candidate = self.candidate.as_ref().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
+    async fn connected(&self) -> Result<usize, Error> {
         let mut tip = self.cx.chain.tip().await?;
         let offset = tip
             .height
             .to_u32()
-            .checked_sub(candidate.base_height.to_u32())
+            .checked_sub(self.candidate.base_height.to_u32())
             .and_then(|offset| usize::try_from(offset).ok());
         match offset {
-            Some(0) if tip.hash == candidate.base => return Ok(0),
-            Some(offset) if offset > 0 && candidate.headers.get(offset - 1) == Some(&tip.hash) => {
+            Some(0) if tip.hash == self.candidate.base => return Ok(0),
+            Some(offset)
+                if offset > 0 && self.candidate.headers.get(offset - 1) == Some(&tip.hash) =>
+            {
                 return Ok(offset);
             }
             _ => {}
         }
-        while tip.hash != candidate.base {
+        while tip.hash != self.candidate.base {
             tip = self.cx.chain.disconnect_tip().await?;
         }
         Ok(0)
@@ -327,20 +314,26 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// permanently.
     async fn invalid_block(&mut self, hash: BlockHash) -> Result<Outcome<Event>, Error> {
         self.cx.invalid_blocks.insert(hash);
-        let candidate = self.candidate.as_mut().ok_or(Error::MissingData {
-            machine: Self::NAME,
-            data: "candidate",
-        })?;
-        if let Some(index) = candidate.headers.iter().position(|header| *header == hash) {
-            candidate.headers.truncate(index);
-            let last = candidate.headers.last().copied().unwrap_or(candidate.base);
+        if let Some(index) = self
+            .candidate
+            .headers
+            .iter()
+            .position(|header| *header == hash)
+        {
+            self.candidate.headers.truncate(index);
+            let last = self
+                .candidate
+                .headers
+                .last()
+                .copied()
+                .unwrap_or(self.candidate.base);
             let entry = self
                 .cx
                 .chain
                 .header(last)
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
-            candidate.chain_work = entry.chain_work;
+            self.candidate.chain_work = entry.chain_work;
         }
         Ok(self.fail(Failure::Permanent))
     }
