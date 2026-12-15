@@ -35,10 +35,10 @@ The module takes header announcements from its [queue](state-machines.md#queue),
 and `chain` directly; every call is synchronous, requests to peers included: `net` returns the peer's answer
 ([requests](../net/README.md#requests)).
 
-| Module  | Calls                                                                                                               |
-|---------|---------------------------------------------------------------------------------------------------------------------|
-| `net`   | `get_peers`, `get_headers`, `get_blocks`                                                                            |
-| `chain` | `validate_headers`, `store_headers`, `header`, `header_at`, `tip`, `store_block`, `connect_block`, `disconnect_tip` |
+| Module  | Calls                                                                                           |
+|---------|-------------------------------------------------------------------------------------------------|
+| `net`   | `get_peers`, `get_headers`, `get_blocks`                                                        |
+| `chain` | `store_headers`, `header`, `header_at`, `tip`, `store_block`, `connect_block`, `disconnect_tip` |
 
 Through `net`, the module asks peers for the following messages:
 

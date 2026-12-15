@@ -48,11 +48,12 @@ async fn serve<R: Send + 'static>(
 
 fn handle_ordinary(state: &State, request: OrdinaryRequest) {
     match request {
-        OrdinaryRequest::ValidateHeaders { headers, reply } => {
-            let _ = reply.send(handlers::validate_headers(state, headers));
-        }
-        OrdinaryRequest::StoreHeaders { headers, reply } => {
-            let _ = reply.send(handlers::store_headers(state, headers));
+        OrdinaryRequest::StoreHeaders {
+            headers,
+            min_chain_work,
+            reply,
+        } => {
+            let _ = reply.send(handlers::store_headers(state, headers, min_chain_work));
         }
         OrdinaryRequest::Header { hash, reply } => {
             let _ = reply.send(handlers::header(state, hash));

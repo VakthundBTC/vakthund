@@ -1,4 +1,5 @@
 use bitcoin::block::Header;
+use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash, BlockHeight, OutPoint};
 use interfaces::chain::{Chain, ChainError, Coin, HeaderEntry, Tip, ValidatedHeaders};
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,17 +15,14 @@ pub struct ChainHandle {
 }
 
 impl Chain for ChainHandle {
-    async fn validate_headers(&self, headers: Vec<Header>) -> Result<ValidatedHeaders, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::ValidateHeaders {
-            headers,
-            reply,
-        })
-        .await
-    }
-
-    async fn store_headers(&self, headers: Vec<Header>) -> Result<(), ChainError> {
+    async fn store_headers(
+        &self,
+        headers: Vec<Header>,
+        min_chain_work: Option<Work>,
+    ) -> Result<ValidatedHeaders, ChainError> {
         call(&self.ordinary, |reply| OrdinaryRequest::StoreHeaders {
             headers,
+            min_chain_work,
             reply,
         })
         .await

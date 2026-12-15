@@ -71,6 +71,8 @@ pub enum ChainError {
     /// The store engine failed; the message is the engine's error.
     #[error("storage failure: {0}")]
     Storage(String),
+    #[error("not enough work: {0}")]
+    NotEnoughWork(Work),
     /// `chain` no longer answers: a handler failed or the workers stopped.
     #[error("chain stopped")]
     Stopped,
@@ -79,21 +81,16 @@ pub enum ChainError {
 /// Every call can also return `Storage` or `Stopped`, both node failures. Every other error is a
 /// rejection that writes nothing.
 pub trait Chain: Send + Sync {
-    /// Headers in chain order, each extending the previous. Writes nothing.
+    /// Headers in chain order, each extending the previous.
+    /// Performs validation.
+    /// Also ejects if the last header's chain work is less or equal than `min_chain_work`.
     ///
-    /// Errors: `NotConnected`, `InvalidHeader`.
-    fn validate_headers(
-        &self,
-        headers: Vec<Header>,
-    ) -> impl Future<Output = Result<ValidatedHeaders, ChainError>> + Send;
-
-    /// Only for headers that `validate_headers` accepted.
-    ///
-    /// Errors: `NotConnected`.
+    /// Errors: `NotConnected`, `InvalidHeader`, `NotEnoughWork`.
     fn store_headers(
         &self,
         headers: Vec<Header>,
-    ) -> impl Future<Output = Result<(), ChainError>> + Send;
+        min_chain_work: Option<Work>,
+    ) -> impl Future<Output = Result<ValidatedHeaders, ChainError>> + Send;
 
     fn header(
         &self,

@@ -96,12 +96,12 @@ pub enum Machine<N, C> {
 
 impl<N: Net, C: Chain> Machine<N, C> {
     /// The machine of the mode, in its first state.
-    pub fn new(mode: Mode, cx: BlockSync<N, C>) -> Self {
-        match mode {
-            Mode::Ibd => Self::Ibd(IbdMachine::new(cx)),
+    pub async fn new(mode: Mode, cx: BlockSync<N, C>) -> Result<Self, Error> {
+        Ok(match mode {
+            Mode::Ibd => Self::Ibd(IbdMachine::new(cx).await?),
             Mode::Standard => Self::Standard(StandardMachine::new(cx)),
             Mode::Reorg(fork) => Self::Reorg(ReorgMachine::new(cx, fork)),
-        }
+        })
     }
 
     pub async fn step(&mut self) -> Result<Outcome<Transition>, Error> {

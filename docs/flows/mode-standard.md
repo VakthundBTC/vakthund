@@ -101,15 +101,16 @@ sequenceDiagram
     else fewer than 2000 headers without H, or the request failed
         Note over BS: discard collected headers, drop H
     end
-    BS ->> C: chain.validate_headers(LCA + 1 ... H)
-    C -->> BS: ok
+    BS ->> C: chain.store_headers(LCA + 1 ... H, min_chain_work = tip's chain work)
+    C -->> BS: ok {last_chain_work}
     Note over BS: H.height = LCA.height + number of headers<br/> H.chain_work = last_chain_work
 ```
 
-If the LCA is the current tip we continue in the [standard flow](#append-new-header). Otherwise, the chain work of H
-(`last_chain_work` returned by `validate_headers`) is compared with the chain work of the tip
-([chain work](../modules/chain/README.md#chain-work)): if it is greater, we fall into [reorg mode](./mode-reorg.md);
-if it is at most the chain work of the tip, the headers LCA + 1 ... H are not stored.
+In `chain.store_headers` the headers LCA + 1 ... H are stored only if the chain work of H is greater than the chain work
+of the tip ([chain work](../modules/chain/README.md#chain-work)). If it is at most the chain work of the tip,
+`chain.store_headers` returns `not_enough_work` and the headers are not stored. Once they are stored: if the LCA is the
+current tip we continue in the [standard flow](#append-new-header); otherwise we fall
+into [reorg mode](./mode-reorg.md).
 
 ### Append new header
 
@@ -130,9 +131,7 @@ sequenceDiagram
     participant N as net
     participant BS as block-sync
     participant C as chain
-    Note over BS: Has validated headers[tip + 1 ... H]
-    BS ->> C: chain.store_headers(headers[tip + 1 ... H])
-    C -->> BS: ok
+    Note over BS: headers tip + 1 ... H are stored
 
     loop blocks_per_request blocks at a time, skipping the blocks with has_block
         BS ->> N: net.get_blocks(announcing peer, hashes)

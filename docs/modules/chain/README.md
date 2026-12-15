@@ -105,8 +105,8 @@ work   = floor(2^256 / (target + 1))
 
 The chain work of a header is the sum of the work of the header and of all its ancestors: the chain work of the genesis
 header is its work; the chain work of every other header is the chain work of its parent plus its work.
-`validate_headers` computes it from `bits` after the `bits` check above and returns it as `last_chain_work`;
-`store_headers` stores it in the header entry. The chain work of the tip is the chain work of the tip block's header
+`store_headers` computes it from `bits` after the `bits` check above, stores it in the header entry and returns it as
+`last_chain_work`. The chain work of the tip is the chain work of the tip block's header
 entry, returned by `tip`.
 
 Two header chains are compared by chain work, never by height: the chain whose last header has the greater chain work
@@ -164,14 +164,22 @@ other calls may run concurrently with each other and with them ([execution](#exe
 
 ### Headers
 
-| Call               | Input                                               | Output                                                                                                                                          |
-|--------------------|-----------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `validate_headers` | headers in chain order, each extending the previous | `ok {first_height, last_height, last_chain_work}`, or `rejected {index, reason}`, or `not_connected` if the first header's parent is not stored |
-| `store_headers`    | headers for which `validate_headers` returned `ok`  | stored with height and chain work; `not_connected` if the first header's parent is not stored                                                   |
-| `header`           | block hash                                          | stored header entry `{header, height, chain_work, has_block}`, or not found; `has_block` is true when the block is in `blocks`                  |
-| `header_at`        | height                                              | header entry of the active chain at that height, or not found                                                                                   |
+| Call            | Input                                                                             | Output                                                                                                                                                                |
+|-----------------|-----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `store_headers` | headers in chain order, each extending the previous and optional `min_chain_work` | `ok {first_height, last_height, last_chain_work}`, or `rejected {index, reason}`, or `not_connected` if the first header's parent is not stored, or `not_enough_work` |
+| `header`        | block hash                                                                        | stored header entry `{header, height, chain_work, has_block}`, or not found; `has_block` is true when the block is in `blocks`                                        |
+| `header_at`     | height                                                                            | header entry of the active chain at that height, or not found                                                                                                         |
 
-`validate_headers` writes nothing.
+`store_headers`:
+
+1. The parent of the first header MUST be stored, otherwise `not_connected`.
+2. Validate the headers ([headers](#headers)) and compute their chain work ([chain work](#chain-work)). If a header is
+   invalid: `rejected {index, reason}`, with the index of the first invalid header.
+3. If `min_chain_work` is given, the chain work of the last header MUST be greater than it. Otherwise`not_enough_work`.
+4. Store the headers with their height and chain work
+   ([storage.md](../../architecture/storage.md#storing-headers)).
+
+A rejection (`not_connected`, `rejected`, `not_enough_work`) writes nothing.
 
 ### Blocks
 

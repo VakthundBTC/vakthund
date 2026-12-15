@@ -7,11 +7,9 @@ mod disconnect_tip;
 mod read;
 mod store_block;
 mod store_headers;
-mod validate_headers;
 
 pub use connect_block::connect_block;
 pub use disconnect_tip::disconnect_tip;
 pub use read::{block, coin, header, header_at, tip};
 pub use store_block::store_block;
 pub use store_headers::store_headers;
-pub use validate_headers::validate_headers;

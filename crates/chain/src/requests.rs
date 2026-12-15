@@ -1,6 +1,7 @@
 //! A request per call, for the queue of its pool (`docs/modules/chain/README.md`, "Execution").
 
 use bitcoin::block::Header;
+use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash, BlockHeight, OutPoint};
 use interfaces::chain::{ChainError, Coin, HeaderEntry, Tip, ValidatedHeaders};
 use tokio::sync::oneshot;
@@ -8,13 +9,10 @@ use tokio::sync::oneshot;
 pub type Reply<T> = oneshot::Sender<Result<T, ChainError>>;
 
 pub enum OrdinaryRequest {
-    ValidateHeaders {
-        headers: Vec<Header>,
-        reply: Reply<ValidatedHeaders>,
-    },
     StoreHeaders {
         headers: Vec<Header>,
-        reply: Reply<()>,
+        min_chain_work: Option<Work>,
+        reply: Reply<ValidatedHeaders>,
     },
     Header {
         hash: BlockHash,
