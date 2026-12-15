@@ -1,5 +1,6 @@
 //! The IBD machine (`docs/modules/block-sync/state-machines.md`, "IBD machine").
 
+use std::cmp::min;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -175,29 +176,45 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     }
 
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
-        let connected = self.connected().await?;
-        // The next blocks after the tip, up to `blocks_per_request` of them missing.
-        let mut batch = Vec::new();
-        let mut end = connected;
-        while batch.len() < self.cx.settings.blocks_per_request
-            && let Some(&hash) = self.candidate.headers.get(end)
-        {
-            end += 1;
+        // where the tip is compared to our candidate headers
+        let begin = self.rewind_to_candidate().await?;
+        let mut end = begin;
+
+        // Form batch: go through the candidate headers and check which we should download.
+        // Collect up to `blocks_per_request`. `end` indicates where we stopped.
+
+        let batch_size = min(
+            self.cx.settings.blocks_per_request,
+            self.candidate.headers.len() - begin,
+        );
+
+        let mut batch = Vec::with_capacity(batch_size);
+
+        while let Some(&header) = self.candidate.headers.get(end) {
             let entry = self
                 .cx
                 .chain
-                .header(hash)
+                .header(header)
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
+
             if !entry.has_block {
-                batch.push(hash);
+                if batch.len() >= batch_size {
+                    break; // Can not download more, stop iterating
+                }
+                // otherwise - add to the batch
+                batch.push(header);
             }
+
+            end += 1;
         }
 
+        // Download blocks
         if !batch.is_empty() {
             let Some(blocks) = self.cx.get_blocks(self.peer()?, batch).await else {
                 return Ok(self.fail(Failure::Temporary(Instant::now())));
             };
+
             for block in blocks {
                 let hash = block.block_hash();
                 match self.cx.chain.store_block(block).await {
@@ -209,19 +226,15 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             }
         }
 
-        for &hash in self
-            .candidate
-            .headers
-            .iter()
-            .skip(connected)
-            .take(end - connected)
-        {
-            match self.cx.chain.connect_block(hash).await {
+        // Connect blocks we have stored data for
+        for &header in &self.candidate.headers[begin..end] {
+            match self.cx.chain.connect_block(header).await {
                 Ok(_) => {}
-                Err(ChainError::Consensus { .. }) => return self.invalid_block(hash).await,
+                Err(ChainError::Consensus { .. }) => return self.invalid_block(header).await,
                 Err(error) => return Err(error.into()),
             }
         }
+
         if end < self.candidate.headers.len() {
             Ok(Outcome::Event(Event::MoreBlocks))
         } else {
@@ -315,27 +328,35 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         Ok(Outcome::Event(Event::HeadersDone))
     }
 
-    /// How many of the candidate's headers are connected. A tip on a fork the candidate leaves
-    /// is disconnected down to the base first.
-    async fn connected(&self) -> Result<usize, Error> {
+    /// Returns how many of the candidate's headers are connected. A tip that is not one of them is
+    /// disconnected down to the base first.
+    async fn rewind_to_candidate(&self) -> Result<usize, Error> {
         let mut tip = self.cx.chain.tip().await?;
-        let offset = tip
-            .height
-            .to_u32()
-            .checked_sub(self.candidate.base_height.to_u32())
-            .and_then(|offset| usize::try_from(offset).ok());
-        match offset {
-            Some(0) if tip.hash == self.candidate.base => return Ok(0),
-            Some(offset)
-                if offset > 0 && self.candidate.headers.get(offset - 1) == Some(&tip.hash) =>
-            {
-                return Ok(offset);
-            }
-            _ => {}
+
+        if tip.hash == self.candidate.base {
+            return Ok(0);
         }
+
+        // The base MUST belong to active chain, so any other tip is above it.
+        if tip.height.to_u32() <= self.candidate.base_height.to_u32() {
+            return Err(Error::Inconsistent {
+                machine: Self::NAME,
+                what: "base on the active chain",
+            });
+        }
+
+        let offset = (tip.height.to_u32() - self.candidate.base_height.to_u32()) as usize;
+
+        // Is tip in our candidate headers?
+        if self.candidate.headers.get(offset - 1) == Some(&tip.hash) {
+            return Ok(offset);
+        }
+
+        // Candidate creates a fork. Disconnect tip until it meets candidate base
         while tip.hash != self.candidate.base {
             tip = self.cx.chain.disconnect_tip().await?;
         }
+
         Ok(0)
     }
 
