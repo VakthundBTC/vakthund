@@ -5,7 +5,11 @@ use interfaces::chain::{Chain, ChainError, Coin, HeaderEntry, Tip, ValidatedHead
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-use crate::requests::{CriticalRequest, OrdinaryRequest, Reply};
+use crate::requests::{
+    BlockRequest, CoinRequest, ConnectBlockRequest, CriticalRequest, DisconnectTipRequest,
+    HeaderAtRequest, HeaderRequest, OrdinaryRequest, Request, StoreBlockRequest,
+    StoreHeadersRequest, TipRequest,
+};
 
 /// Sends each call to the queue of its pool and awaits the answer.
 #[derive(Clone)]
@@ -20,82 +24,90 @@ impl Chain for ChainHandle {
         headers: Vec<Header>,
         min_chain_work: Option<Work>,
     ) -> Result<ValidatedHeaders, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::StoreHeaders {
+        let input = StoreHeadersRequest {
             headers,
             min_chain_work,
-            reply,
-        })
-        .await
+        };
+        call(&self.ordinary, OrdinaryRequest::StoreHeaders, input).await
     }
 
     async fn header(&self, hash: BlockHash) -> Result<Option<HeaderEntry>, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::Header {
-            hash,
-            reply,
-        })
+        call(
+            &self.ordinary,
+            OrdinaryRequest::Header,
+            HeaderRequest { hash },
+        )
         .await
     }
 
     async fn header_at(&self, height: BlockHeight) -> Result<Option<HeaderEntry>, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::HeaderAt {
-            height,
-            reply,
-        })
+        call(
+            &self.ordinary,
+            OrdinaryRequest::HeaderAt,
+            HeaderAtRequest { height },
+        )
         .await
     }
 
     async fn store_block(&self, block: Block) -> Result<(), ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::StoreBlock {
-            block,
-            reply,
-        })
+        call(
+            &self.ordinary,
+            OrdinaryRequest::StoreBlock,
+            StoreBlockRequest { block },
+        )
         .await
     }
 
     async fn connect_block(&self, hash: BlockHash) -> Result<Tip, ChainError> {
-        call(&self.critical, |reply| CriticalRequest::ConnectBlock {
-            hash,
-            reply,
-        })
+        call(
+            &self.critical,
+            CriticalRequest::ConnectBlock,
+            ConnectBlockRequest { hash },
+        )
         .await
     }
 
     async fn block(&self, hash: BlockHash) -> Result<Option<Block>, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::Block {
-            hash,
-            reply,
-        })
+        call(
+            &self.ordinary,
+            OrdinaryRequest::Block,
+            BlockRequest { hash },
+        )
         .await
     }
 
     async fn tip(&self) -> Result<Tip, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::Tip { reply }).await
+        call(&self.ordinary, OrdinaryRequest::Tip, TipRequest).await
     }
 
     async fn disconnect_tip(&self) -> Result<Tip, ChainError> {
-        call(&self.critical, |reply| CriticalRequest::DisconnectTip {
-            reply,
-        })
+        call(
+            &self.critical,
+            CriticalRequest::DisconnectTip,
+            DisconnectTipRequest,
+        )
         .await
     }
 
     async fn coin(&self, outpoint: OutPoint) -> Result<Option<Coin>, ChainError> {
-        call(&self.ordinary, |reply| OrdinaryRequest::Coin {
-            outpoint,
-            reply,
-        })
+        call(
+            &self.ordinary,
+            OrdinaryRequest::Coin,
+            CoinRequest { outpoint },
+        )
         .await
     }
 }
 
-/// Sends the request to the queue and awaits its answer.
-async fn call<R, T>(
+/// Wraps the input in its pool's request with `variant`, sends it and awaits the answer.
+async fn call<R, C, T>(
     queue: &UnboundedSender<R>,
-    request: impl FnOnce(Reply<T>) -> R,
+    variant: fn(Request<C, T>) -> R,
+    input: C,
 ) -> Result<T, ChainError> {
     let (reply, answer) = oneshot::channel();
     queue
-        .send(request(reply))
+        .send(variant(Request { call: input, reply }))
         .map_err(|_| ChainError::Stopped)?;
     answer.await.map_err(|_| ChainError::Stopped)?
 }

@@ -1,11 +1,12 @@
 use bitcoin::{BlockHeight, OutPoint};
 use interfaces::chain::{ChainError, Tip};
 
+use crate::requests::DisconnectTipRequest;
 use crate::state::State;
 use crate::tables::{Active, Blocks, Coins, Meta, MetaKey, TipRecord, Undo};
 
 /// `docs/architecture/storage.md`, "Disconnecting the tip block".
-pub fn disconnect_tip(state: &State) -> Result<Tip, ChainError> {
+pub fn disconnect_tip(state: &State, _: DisconnectTipRequest) -> Result<Tip, ChainError> {
     // Only `connect_block` and `disconnect_tip` change the active chain, and they run one at a
     // time, so the tip read here stays the tip until the write.
     let (tip, parent_hash) = {

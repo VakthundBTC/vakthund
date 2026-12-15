@@ -8,7 +8,7 @@ use tokio::task;
 
 use crate::error::Error;
 use crate::handlers;
-use crate::requests::{CriticalRequest, OrdinaryRequest};
+use crate::requests::{CriticalRequest, OrdinaryRequest, Request};
 use crate::state::State;
 
 pub struct Workers {
@@ -48,41 +48,37 @@ async fn serve<R: Send + 'static>(
 
 fn handle_ordinary(state: &State, request: OrdinaryRequest) {
     match request {
-        OrdinaryRequest::StoreHeaders {
-            headers,
-            min_chain_work,
-            reply,
-        } => {
-            let _ = reply.send(handlers::store_headers(state, headers, min_chain_work));
+        OrdinaryRequest::StoreHeaders(Request { call, reply }) => {
+            let _ = reply.send(handlers::store_headers(state, call));
         }
-        OrdinaryRequest::Header { hash, reply } => {
-            let _ = reply.send(handlers::header(state, hash));
+        OrdinaryRequest::Header(Request { call, reply }) => {
+            let _ = reply.send(handlers::header(state, call));
         }
-        OrdinaryRequest::HeaderAt { height, reply } => {
-            let _ = reply.send(handlers::header_at(state, height));
+        OrdinaryRequest::HeaderAt(Request { call, reply }) => {
+            let _ = reply.send(handlers::header_at(state, call));
         }
-        OrdinaryRequest::StoreBlock { block, reply } => {
-            let _ = reply.send(handlers::store_block(state, block));
+        OrdinaryRequest::StoreBlock(Request { call, reply }) => {
+            let _ = reply.send(handlers::store_block(state, call));
         }
-        OrdinaryRequest::Block { hash, reply } => {
-            let _ = reply.send(handlers::block(state, hash));
+        OrdinaryRequest::Block(Request { call, reply }) => {
+            let _ = reply.send(handlers::block(state, call));
         }
-        OrdinaryRequest::Tip { reply } => {
-            let _ = reply.send(handlers::tip(state));
+        OrdinaryRequest::Tip(Request { call, reply }) => {
+            let _ = reply.send(handlers::tip(state, call));
         }
-        OrdinaryRequest::Coin { outpoint, reply } => {
-            let _ = reply.send(handlers::coin(state, outpoint));
+        OrdinaryRequest::Coin(Request { call, reply }) => {
+            let _ = reply.send(handlers::coin(state, call));
         }
     }
 }
 
 fn handle_critical(state: &State, request: CriticalRequest) {
     match request {
-        CriticalRequest::ConnectBlock { hash, reply } => {
-            let _ = reply.send(handlers::connect_block(state, hash));
+        CriticalRequest::ConnectBlock(Request { call, reply }) => {
+            let _ = reply.send(handlers::connect_block(state, call));
         }
-        CriticalRequest::DisconnectTip { reply } => {
-            let _ = reply.send(handlers::disconnect_tip(state));
+        CriticalRequest::DisconnectTip(Request { call, reply }) => {
+            let _ = reply.send(handlers::disconnect_tip(state, call));
         }
     }
 }

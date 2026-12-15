@@ -5,6 +5,7 @@ use bitcoin::{Block, BlockHeight};
 use interfaces::chain::{ChainError, RejectReason};
 
 use crate::consensus::Consensus;
+use crate::requests::StoreBlockRequest;
 use crate::state::State;
 use crate::tables::{Blocks, Headers};
 
@@ -15,7 +16,10 @@ const MAX_BLOCK_LEGACY_SIGOPS: usize = 80_000 / 4;
 
 /// `docs/modules/chain/README.md`, "Blocks": the checks, then one batch with the block and
 /// `has_block`, then the index.
-pub fn store_block(state: &State, block: Block) -> Result<(), ChainError> {
+pub fn store_block(
+    state: &State,
+    StoreBlockRequest { block }: StoreBlockRequest,
+) -> Result<(), ChainError> {
     let hash = block.block_hash();
     // Not held during the checks, so they do not block the other calls.
     let height = state

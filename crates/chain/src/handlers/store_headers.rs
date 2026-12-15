@@ -10,6 +10,7 @@ use interfaces::chain::{ChainError, HeaderEntry, RejectReason, ValidatedHeaders}
 
 use crate::consensus::Consensus;
 use crate::index::Index;
+use crate::requests::StoreHeadersRequest;
 use crate::state::State;
 use crate::tables::Headers;
 
@@ -18,8 +19,10 @@ use crate::tables::Headers;
 /// `has_block`. One batch, then the index.
 pub fn store_headers(
     state: &State,
-    headers: Vec<Header>,
-    min_chain_work: Option<Work>,
+    StoreHeadersRequest {
+        headers,
+        min_chain_work,
+    }: StoreHeadersRequest,
 ) -> Result<ValidatedHeaders, ChainError> {
     // A clock before the epoch makes every header too new, which is the safe side.
     let now = SystemTime::now()

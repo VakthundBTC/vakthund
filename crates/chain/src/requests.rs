@@ -8,38 +8,56 @@ use tokio::sync::oneshot;
 
 pub type Reply<T> = oneshot::Sender<Result<T, ChainError>>;
 
+/// A call's input `C` and the reply for its answer `T`.
+pub struct Request<C, T> {
+    pub call: C,
+    pub reply: Reply<T>,
+}
+
 pub enum OrdinaryRequest {
-    StoreHeaders {
-        headers: Vec<Header>,
-        min_chain_work: Option<Work>,
-        reply: Reply<ValidatedHeaders>,
-    },
-    Header {
-        hash: BlockHash,
-        reply: Reply<Option<HeaderEntry>>,
-    },
-    HeaderAt {
-        height: BlockHeight,
-        reply: Reply<Option<HeaderEntry>>,
-    },
-    StoreBlock {
-        block: Block,
-        reply: Reply<()>,
-    },
-    Block {
-        hash: BlockHash,
-        reply: Reply<Option<Block>>,
-    },
-    Tip {
-        reply: Reply<Tip>,
-    },
-    Coin {
-        outpoint: OutPoint,
-        reply: Reply<Option<Coin>>,
-    },
+    StoreHeaders(Request<StoreHeadersRequest, ValidatedHeaders>),
+    Header(Request<HeaderRequest, Option<HeaderEntry>>),
+    HeaderAt(Request<HeaderAtRequest, Option<HeaderEntry>>),
+    StoreBlock(Request<StoreBlockRequest, ()>),
+    Block(Request<BlockRequest, Option<Block>>),
+    Tip(Request<TipRequest, Tip>),
+    Coin(Request<CoinRequest, Option<Coin>>),
 }
 
 pub enum CriticalRequest {
-    ConnectBlock { hash: BlockHash, reply: Reply<Tip> },
-    DisconnectTip { reply: Reply<Tip> },
+    ConnectBlock(Request<ConnectBlockRequest, Tip>),
+    DisconnectTip(Request<DisconnectTipRequest, Tip>),
 }
+
+pub struct StoreHeadersRequest {
+    pub headers: Vec<Header>,
+    pub min_chain_work: Option<Work>,
+}
+
+pub struct HeaderRequest {
+    pub hash: BlockHash,
+}
+
+pub struct HeaderAtRequest {
+    pub height: BlockHeight,
+}
+
+pub struct StoreBlockRequest {
+    pub block: Block,
+}
+
+pub struct BlockRequest {
+    pub hash: BlockHash,
+}
+
+pub struct TipRequest;
+
+pub struct CoinRequest {
+    pub outpoint: OutPoint,
+}
+
+pub struct ConnectBlockRequest {
+    pub hash: BlockHash,
+}
+
+pub struct DisconnectTipRequest;
