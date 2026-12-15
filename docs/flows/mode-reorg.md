@@ -12,12 +12,12 @@ ours — so we have to reorganize our node. The chain of A..B usually appears wh
 with unknown parent, so it starts searching LCA as described
 in [processing-headers](mode-standard.md#processing-headers).
 
-Note: If the chain work of B is at most the chain work of the tip, it is not a reorg: the headers (A+1)..B are rejected
-and not stored. On equal chain work the node keeps its current chain.
+Note: If the chain work of B is at most the chain work of the tip, it is not a reorg: `chain.store_headers` returns
+`not_enough_work` and the headers (A+1)..B are not stored. On equal chain work the node keeps its current chain.
 
 A reorg proceeds as follows, with k = tip − height(A):
 
-1. `block-sync` stores the headers (A+1)..B with `chain.store_headers`.
+1. `block-sync` stores the headers (A+1)..B with `chain.store_headers`, with the tip's chain work as `min_chain_work`.
 2. `block-sync` downloads the blocks (A+1)..B, still in standard mode
    ([DownloadBlocks](../modules/block-sync/state-machines.md#downloadblocks)): blocks that are already stored are not
    requested; the others are requested from the peer that announced B with `net.get_blocks`, `blocks_per_request` at a
@@ -42,10 +42,8 @@ sequenceDiagram
     participant C as chain
     participant P as announcing peer
     Note over BS: knows alternative chain of headers tip-k ... tip+1, where tip-k is A (the LCA)
-    BS ->> C: chain.validate_headers(tip-k+1 ... tip+1)
-    C -->> BS: ok
-    BS ->> C: chain.store_headers(tip-k+1 ... tip+1)
-    C -->> BS: ok
+    BS ->> C: chain.store_headers(tip-k+1 ... tip+1, min_chain_work = tip's chain work)
+    C -->> BS: ok {last_chain_work}
     Note over BS: standard mode: download the blocks of the alternative chain
     loop blocks_per_request blocks at a time in tip-k+1 ... tip+1, skipping the blocks with has_block
         BS ->> N: net.get_blocks(peer, hashes)

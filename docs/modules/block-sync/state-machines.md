@@ -170,7 +170,7 @@ The machine keeps, in every state:
 | candidate | the header chain IBD syncs to: its base, a block of the active chain, and the stored headers after it in order, with the chain work of the last one. Kept when the sync peer changes. |
 | sync peer | the peer chosen in ChoosePeer                                                                                                                                                         |
 
-A peer has a permanent failure when it sent invalid headers (`validate_headers` rejected or `not_connected`), a mutated
+A peer has a permanent failure when it sent invalid headers (`store_headers` rejected or `not_connected`), a mutated
 block (`store_block` rejected `{mutated}`) or a block invalid by consensus. Every other failure is temporary: its
 requests [failed](#failed-requests), or its chain has no more work than `minimum_chain_work`. The IBD machine never
 chooses a peer with a permanent failure again.
@@ -193,7 +193,7 @@ chooses a peer with a permanent failure again.
 
 | Holds       | —                                                                                                                                                                                                                                                                                                                                                                           |
 |-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Calls `net.get_headers` with the last header of the candidate as the locator, and no stop hash. The answer is validated with `chain.validate_headers`, stored with `chain.store_headers`, and added to the candidate.                                                                                                                                                       |
+| On entering | Calls `net.get_headers` with the last header of the candidate as the locator, and no stop hash. The answer is validated and stored with `chain.store_headers`, without `min_chain_work`, and added to the candidate.                                                                                                                                                        |
 | Emits       | `MoreHeaders` for a full answer (2000 headers). For a shorter one, the last: `HeadersDone` if the candidate's chain work is above `minimum_chain_work`; otherwise the sync peer is behind, a temporary failure, `SyncPeerFailed`. Rejected or `not_connected`: a permanent failure, `SyncPeerFailed`; the headers stored before stay. The request failed: `SyncPeerFailed`. |
 
 The headers of a peer that is behind stay stored and in the candidate: another peer may extend them.
@@ -254,10 +254,10 @@ machine works on a candidate.
 
 ### CheckingHeader
 
-| Holds       | the announced headers; H is the last one                                                                                                                                                                                                                                                                                                                                |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Looks up the parent of the first header with `chain.header`. If it is stored: `chain.validate_headers`, and if the chain work of H (`last_chain_work`) is above the tip's, `chain.store_headers`.                                                                                                                                                                       |
-| Emits       | `ParentUnknown` with H when the parent is not stored. `CandidateFound` with H as the candidate when the headers are stored. `CandidateDropped` when they are rejected or have at most the tip's chain work: nothing is stored. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)). |
+| Holds       | the announced headers; H is the last one                                                                                                                                                                                                                                                                                                                |
+|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Looks up the parent of the first header with `chain.header`. If it is stored: `chain.store_headers` with the tip's chain work as `min_chain_work`.                                                                                                                                                                                                      |
+| Emits       | `ParentUnknown` with H when the parent is not stored. `CandidateFound` with H as the candidate when the headers are stored. `CandidateDropped` when they are rejected or `not_enough_work`: nothing is stored. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)). |
 
 ### LocateHeaders
 
@@ -273,9 +273,13 @@ machine works on a candidate.
 | On entering | Calls `net.get_headers` with the last header collected as the locator and the stop hash H. |
 | Emits       | as LocateHeaders                                                                           |
 
-When the headers are complete they are validated with `chain.validate_headers`. Rejected, containing an invalid block,
-or with at most the tip's chain work at H: `CandidateDropped`, nothing stored. Otherwise `chain.store_headers` and
-`CandidateFound` with H as the candidate.
+When the headers are complete (the last answer ends with H):
+
+1. If one of them is an [invalid block](#invalid-blocks), the candidate is dropped: `CandidateDropped`.
+2. Otherwise the headers are passed to `chain.store_headers` with the tip's chain work as `min_chain_work`, so they are
+   stored only if H has more chain work than the tip.
+3. If they are stored, H becomes the candidate: `CandidateFound`. If `chain` refuses them (`rejected`, `not_connected`
+   or `not_enough_work`), nothing is stored: `CandidateDropped`.
 
 ### DownloadBlocks
 

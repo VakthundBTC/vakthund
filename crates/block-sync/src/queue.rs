@@ -32,7 +32,7 @@ impl MessageQueue for QueueSender {
     fn push(&self, message: RoutedMessage) -> Result<(), QueueError> {
         let length = message.payload.len();
         self.size
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |size| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |size| {
                 size.checked_add(length).filter(|&size| size <= QUEUE_SIZE)
             })
             .map_err(|_| QueueError::Full)?;

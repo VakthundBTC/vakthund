@@ -244,18 +244,23 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         if self.contains_invalid(&headers) {
             return Ok(Outcome::Event(Event::CandidateDropped));
         }
-        let validated = match self.cx.chain.validate_headers(headers.clone()).await {
-            Ok(validated) => validated,
-            Err(ChainError::InvalidHeader { .. } | ChainError::NotConnected) => {
-                return Ok(Outcome::Event(Event::CandidateDropped));
-            }
-            Err(error) => return Err(error.into()),
-        };
+
         let tip = self.cx.chain.tip().await?;
-        if validated.last_chain_work <= tip.chain_work {
-            return Ok(Outcome::Event(Event::CandidateDropped));
+
+        if let Err(error) = self
+            .cx
+            .chain
+            .store_headers(headers.clone(), Some(tip.chain_work))
+            .await
+        {
+            return match error {
+                ChainError::InvalidHeader { .. }
+                | ChainError::NotConnected
+                | ChainError::NotEnoughWork(..) => Ok(Outcome::Event(Event::CandidateDropped)),
+                _ => Err(error.into()),
+            };
         }
-        self.cx.chain.store_headers(headers).await?;
+
         Ok(Outcome::Event(Event::CandidateFound))
     }
 
