@@ -52,6 +52,15 @@ pub struct Peer {
     pub state: PeerState,
 }
 
+impl Peer {
+    pub fn has_features(&self, features: ServiceFlags) -> bool {
+        let Some(peer_features) = self.features.as_ref() else {
+            return false;
+        };
+        peer_features.services.has(features)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NetError {
     /// A request got no answer (`docs/modules/net/README.md`, "Requests"); not a node failure:
@@ -84,6 +93,7 @@ pub trait Net: Send + Sync {
     fn get_peers(
         &self,
         state: Option<PeerState>,
+        required_features: Option<ServiceFlags>,
     ) -> impl Future<Output = Result<Vec<Peer>, NetError>> + Send;
 
     fn get_peer(&self, id: PeerId) -> impl Future<Output = Result<Option<Peer>, NetError>> + Send;
