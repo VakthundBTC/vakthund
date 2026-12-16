@@ -42,9 +42,10 @@ height 0. The genesis coinbase output is not added to the UTXO set, as in Bitcoi
 
 Consensus rules are the ones active at the height of the header or block on the network in use (main, testnet4,
 regtest; signet is not supported in v0.1). The `chain` module validates headers and blocks with the constants of the
-[consensus parameters](#consensus-parameters) table below. From rust-bitcoin's network parameters `chain` takes only
-the proof-of-work parameters: proof-of-work limit, target spacing, target timespan, the min-difficulty flag and the
-no-retargeting flag.
+[consensus parameters](#consensus-parameters) table below. From rust-bitcoin's network parameters `chain` takes
+the proof-of-work parameters (proof-of-work limit, target spacing, target timespan, the min-difficulty flag and the
+no-retargeting flag), the BIP34, BIP65 and BIP66 heights and the BIP94 flag; their values match the table. The other
+constants of the table are `chain`'s own.
 
 ### Consensus parameters
 

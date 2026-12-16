@@ -3,21 +3,26 @@
 use bitcoin::network::Params;
 use bitcoin::{BlockHash, BlockHeight, Network, TestnetVersion};
 
+/// Bitcoin Core's `MedianTimeSpan`.
+pub const MEDIAN_TIME_SPAN: usize = 11;
+/// Bitcoin Core's `MAX_FUTURE_BLOCK_TIME`, in seconds.
+pub const MAX_FUTURE_BLOCK_TIME: i64 = 2 * 60 * 60;
+/// Bitcoin Core's `MAX_TIMEWARP` of BIP94, in seconds.
+pub const MAX_TIMEWARP: i64 = 600;
+/// Bitcoin Core's `COINBASE_MATURITY`, in blocks: the same on every network.
+#[expect(dead_code, reason = "read by connect_block")]
+pub const COINBASE_MATURITY: u32 = 100;
+
 #[expect(dead_code, reason = "the rest is read by the block checks")]
 pub struct Consensus {
-    /// Only the proof-of-work fields are used: the limit, spacing, timespan, min-difficulty and
-    /// no-retargeting flags. The other constants are the fields below.
-    pub pow: Params,
-    pub bip34_height: BlockHeight,
+    /// rust-bitcoin's parameters: proof of work, the BIP34, BIP65 and BIP66 heights and BIP94.
+    /// The fields below are the constants it does not have.
+    pub params: Params,
     /// Main only: the hash of the block at the BIP34 height.
     pub bip34_hash: Option<BlockHash>,
-    pub bip66_height: BlockHeight,
-    pub bip65_height: BlockHeight,
     pub csv_height: BlockHeight,
     pub segwit_height: BlockHeight,
     pub halving_interval: u32,
-    pub coinbase_maturity: u32,
-    pub bip94: bool,
 }
 
 impl Consensus {
@@ -25,42 +30,29 @@ impl Consensus {
     pub fn new(network: Network) -> Option<Self> {
         let consensus = match network {
             Network::Bitcoin => Self {
-                pow: Params::MAINNET,
-                bip34_height: BlockHeight::from_u32(227_931),
+                params: Params::MAINNET,
                 bip34_hash: Some(BlockHash::from_byte_array(MAIN_BIP34_HASH)),
-                bip66_height: BlockHeight::from_u32(363_725),
-                bip65_height: BlockHeight::from_u32(388_381),
                 csv_height: BlockHeight::from_u32(419_328),
                 segwit_height: BlockHeight::from_u32(481_824),
                 halving_interval: 210_000,
-                coinbase_maturity: 100,
-                bip94: false,
             },
-            Network::Testnet(TestnetVersion::V4) => Self {
-                bip94: true,
-                ..Self::test(Params::TESTNET4, BlockHeight::from_u32(1), 210_000)
-            },
+            Network::Testnet(TestnetVersion::V4) => {
+                Self::test(Params::TESTNET4, BlockHeight::from_u32(1), 210_000)
+            }
             Network::Regtest => Self::test(Params::REGTEST, BlockHeight::ZERO, 150),
             Network::Testnet(_) | Network::Signet => return None,
         };
         Some(consensus)
     }
 
-    /// The constants testnet4 and regtest share: every soft fork from height 1, except
-    /// SegWit.
-    fn test(pow: Params, segwit_height: BlockHeight, halving_interval: u32) -> Self {
-        let one = BlockHeight::from_u32(1);
+    /// The constants testnet4 and regtest share: CSV from height 1.
+    fn test(params: Params, segwit_height: BlockHeight, halving_interval: u32) -> Self {
         Self {
-            pow,
-            bip34_height: one,
+            params,
             bip34_hash: None,
-            bip66_height: one,
-            bip65_height: one,
-            csv_height: one,
+            csv_height: BlockHeight::from_u32(1),
             segwit_height,
             halving_interval,
-            coinbase_maturity: 100,
-            bip94: false,
         }
     }
 }

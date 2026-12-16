@@ -40,6 +40,8 @@ impl Index {
         self.headers.get(hash)
     }
 
+    /// Whether the header `hash` at `height` is on the active chain: the active entry at that
+    /// height has this hash.
     pub fn is_active(&self, hash: BlockHash, height: BlockHeight) -> bool {
         usize::try_from(height.to_u32())
             .ok()
