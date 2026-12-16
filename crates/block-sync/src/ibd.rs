@@ -4,16 +4,16 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::active_chain::locator_heights;
+use crate::block_sync::BlockSync;
+use crate::error::Error;
+use crate::machine::{Mode, Outcome, StateMachine, Until};
 use bitcoin::block::Header;
 use bitcoin::pow::Work;
 use bitcoin::{BlockHash, BlockHeight};
 use bitcoin_p2p_messages::ServiceFlags;
 use interfaces::chain::{Chain, ChainError, Tip};
 use interfaces::net::{Net, PeerId, PeerState};
-
-use crate::block_sync::BlockSync;
-use crate::error::Error;
-use crate::machine::{Mode, Outcome, StateMachine, Until};
 
 /// Headers in one `headers` message.
 const MAX_HEADERS: usize = 2000;
@@ -43,7 +43,14 @@ enum Failure {
     Permanent,
 }
 
-/// The header chain IBD syncs to. Kept when the sync peer changes.
+/// The header chain IBD syncs to.
+///
+/// The candidate starts at a block of the active chain, the base, and lists the stored headers
+/// after it, so header `i` is at height `base_height + 1 + i`. It is kept when the sync peer
+/// changes: LocateHeaders builds its locator over the candidate's chain, so a new sync peer
+/// continues from where its chain meets the candidate. The candidate is cut after that block, or
+/// restarts there when it is on the active chain below the base. BlocksDownload connects its
+/// blocks in order, after disconnecting a tip that is on a fork the candidate leaves.
 struct Candidate {
     /// A block of the active chain.
     base: BlockHash,
@@ -56,11 +63,88 @@ struct Candidate {
 
 impl From<Tip> for Candidate {
     fn from(tip: Tip) -> Self {
+        Candidate::new(tip.hash, tip.height, tip.chain_work)
+    }
+}
+
+impl Candidate {
+    /// A candidate with no headers, starting at a block of the active chain.
+    fn new(base: BlockHash, base_height: BlockHeight, chain_work: Work) -> Self {
         Candidate {
-            base: tip.hash,
-            base_height: tip.height,
+            base,
+            base_height,
             headers: Vec::new(),
-            chain_work: tip.chain_work,
+            chain_work,
+        }
+    }
+
+    /// Where the next headers attach: the last header, or the base when there is none.
+    fn last(&self) -> BlockHash {
+        self.headers.last().copied().unwrap_or(self.base)
+    }
+
+    /// How many of the headers are at or below the block, if the block is the base or one of the
+    /// headers. For the tip, this is how many of the candidate's blocks are connected.
+    ///
+    /// `height` MUST be the block's own height: it picks the one header to compare. A wrong one
+    /// makes the block look absent.
+    fn position(&self, hash: BlockHash, height: BlockHeight) -> Option<usize> {
+        if hash == self.base {
+            return Some(0);
+        }
+
+        if height <= self.base_height {
+            return None;
+        }
+
+        let offset = (height.to_u32() - self.base_height.to_u32()) as usize;
+        (self.headers.get(offset - 1) == Some(&hash)).then_some(offset)
+    }
+
+    /// The block before one of the headers: the previous header, or the base for the first.
+    fn parent(&self, hash: BlockHash) -> Option<BlockHash> {
+        let index = self.headers.iter().position(|header| *header == hash)?;
+
+        if index == 0 {
+            return Some(self.base);
+        }
+
+        Some(self.headers[index - 1])
+    }
+
+    /// Appends stored headers that extend the last one. `chain_work` is of the new last header.
+    fn extend(&mut self, hashes: impl IntoIterator<Item = BlockHash>, chain_work: Work) {
+        self.headers.extend(hashes);
+        self.chain_work = chain_work;
+    }
+
+    /// Drops the headers after the block, if the block is the base or one of the headers.
+    /// `chain_work` is of that block, the new last one. Returns whether the candidate has it.
+    fn cut_after(&mut self, hash: BlockHash, chain_work: Work) -> bool {
+        if hash == self.base {
+            self.headers.clear();
+            self.chain_work = chain_work;
+            return true;
+        }
+
+        let Some(index) = self.headers.iter().position(|h| h == &hash) else {
+            return false;
+        };
+
+        self.headers.truncate(index + 1);
+        self.chain_work = chain_work;
+        true
+    }
+
+    fn height(&self) -> u32 {
+        self.base_height.to_u32() + self.headers.len() as u32
+    }
+
+    fn header_by_height(&self, height: u32) -> Option<BlockHash> {
+        let base = self.base_height.to_u32();
+        match height.checked_sub(base)? {
+            0 => Some(self.base),
+            offset => self.headers.get(offset as usize - 1).copied(),
         }
     }
 }
@@ -95,7 +179,10 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         self.cx
     }
 
-    /// A peer without a failure first, then the one whose temporary failure is the oldest.
+    /// ChoosePeer: picks the sync peer among the connected peers with `NODE_NETWORK` and
+    /// `NODE_WITNESS`. A peer without a failure first, then the one whose temporary failure is
+    /// the oldest; a peer with a permanent failure is never chosen. With no peer to choose, waits
+    /// `PEER_WAIT` and runs again.
     async fn choose_peer(&mut self) -> Result<Outcome<Event>, Error> {
         let peers = self
             .cx
@@ -116,7 +203,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             return Ok(Outcome::Event(Event::PeerChosen));
         }
 
-        // Find the first peer with latest failure time
+        // Find the first peer with the oldest failure time
         let chosen_temporary_failed = peers
             .iter()
             .filter_map(|peer| match self.failures.get(&peer.id) {
@@ -140,29 +227,77 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         })
     }
 
+    /// Finds where the new sync peer's chain meets the candidate, and continues the
+    /// candidate from there with the peer's first answer.
+    ///
+    /// The locator runs over the candidate's chain: its headers, then the active chain at and
+    /// below the base. The peer answers after the first locator hash on its best chain, and `net`
+    /// accepts only an answer whose first parent is in the locator. So that parent is either
+    /// - the base or one of the candidate's headers, and the candidate is cut after it;
+    /// - or an active-chain block below the base, and the candidate restarts there.
+    ///
+    /// An empty answer changes nothing.
+    ///
+    /// Assumes the base is on the active chain, so every locator hash is stored.
     async fn locate_headers(&mut self) -> Result<Outcome<Event>, Error> {
-        let mut locator: Vec<BlockHash> =
-            self.candidate.headers.last().copied().into_iter().collect();
-        locator.extend(self.cx.full_locator().await?);
+        // Build locator based on our candidate headers
+        let locator_heights = locator_heights(self.candidate.height());
+        let mut locator: Vec<BlockHash> = Vec::with_capacity(locator_heights.len());
+
+        for height in locator_heights {
+            let header = if let Some(header) = self.candidate.header_by_height(height) {
+                header
+            } else {
+                self.cx
+                    .chain
+                    .header_at(BlockHeight::from_u32(height))
+                    .await?
+                    .ok_or(ChainError::UnknownHeader)?
+                    .header
+                    .block_hash()
+            };
+
+            locator.push(header);
+        }
 
         let Some(headers) = self.cx.get_headers(self.peer()?, locator, ZERO_HASH).await else {
             return Ok(self.fail(Failure::Temporary(Instant::now())));
         };
 
+        // Check if we have to change the candidate
         if let Some(first) = headers.first() {
-            self.leave_at(first.prev_blockhash).await?;
+            // Must be stored as it either from active chain or candidate headers
+            let entry = self
+                .cx
+                .chain
+                .header(first.prev_blockhash)
+                .await?
+                .ok_or(ChainError::UnknownHeader)?;
+
+            // Either cut candidate or update it with new base and empty headers
+            if !self
+                .candidate
+                .cut_after(first.prev_blockhash, entry.chain_work)
+            {
+                // An active-chain block below the base.
+                self.candidate =
+                    Candidate::new(first.prev_blockhash, entry.height, entry.chain_work);
+            }
         }
 
         self.add_headers(headers).await
     }
 
+    /// Asks the sync peer for the headers after the candidate's last one and adds
+    /// them, until an answer has fewer than 2000 headers.
+    ///
+    /// `net` accepts only an answer whose first parent is the candidate's last header, so every
+    /// answer extends the candidate. A peer that no longer has that header on its best chain gives
+    /// no such answer: the request times out, and the peer fails temporarily.
+    ///
+    /// Assumes LocateHeaders ran for this sync peer, so the peer knows the candidate's last header.
     async fn headers_download(&mut self) -> Result<Outcome<Event>, Error> {
-        let last = self
-            .candidate
-            .headers
-            .last()
-            .copied()
-            .unwrap_or(self.candidate.base);
+        let last = self.candidate.last();
 
         let Some(headers) = self
             .cx
@@ -175,13 +310,40 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         self.add_headers(headers).await
     }
 
+    /// Downloads and connects the candidate's blocks, one batch per call.
+    ///
+    /// A tip that is neither the base nor one of the candidate's headers is on a fork the candidate
+    /// leaves: it is disconnected down to the base first. Then up to `blocks_per_request` missing
+    /// blocks after the tip are requested and stored, and the stored blocks after the tip, up to
+    /// the next missing one, are connected in order. `ModeChange` to standard mode once the
+    /// candidate's last block is connected.
+    ///
+    /// Assumes the base is on the active chain and that every candidate header is stored.
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
         // where the tip is compared to our candidate headers
-        let begin = self.rewind_to_candidate().await?;
-        let mut end = begin;
+        let tip = self.cx.chain.tip().await?;
+
+        if tip.height < self.candidate.base_height {
+            // Should never happen
+            return Err(Error::Inconsistent {
+                machine: Self::NAME,
+                what: "tip at or below the candidate's base",
+            });
+        }
+
+        // check two cases: tip is among candidate headers or candidate base points to earlier fork
+        let begin = if let Some(offset) = self.candidate.position(tip.hash, tip.height) {
+            offset
+        } else {
+            // Candidate creates a fork. Disconnect tip until it meets candidate base
+            while self.cx.chain.disconnect_tip().await?.hash != self.candidate.base {}
+            0
+        };
 
         // Form batch: go through the candidate headers and check which we should download.
         // Collect up to `blocks_per_request`. `end` indicates where we stopped.
+
+        let mut end = begin;
 
         let batch_size = min(
             self.cx.settings.blocks_per_request,
@@ -242,65 +404,10 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         }
     }
 
-    /// The parent of the first header of an answer is where the peer's chain leaves ours: on
-    /// the active chain it becomes the base, among the candidate's headers the candidate is cut
-    /// after it. A parent that is not stored is left to `validate_headers`.
-    async fn leave_at(&mut self, parent: BlockHash) -> Result<(), Error> {
-        let Some(entry) = self.cx.chain.header(parent).await? else {
-            return Ok(());
-        };
-
-        // Does parent belong to our active chain?
-        if self.cx.is_active(&entry).await? {
-            // Yes, then – change candidate
-            self.candidate = Candidate {
-                base: parent,
-                base_height: entry.height,
-                headers: Vec::new(),
-                chain_work: entry.chain_work,
-            };
-
-            return Ok(());
-        }
-
-        // Is parent in candidate headers?
-        if let Some(index) = self
-            .candidate
-            .headers
-            .iter()
-            .position(|hash| *hash == parent)
-        {
-            // Yes, then – keep only headers up to and including the parent
-            self.candidate.headers.truncate(index + 1);
-            self.candidate.chain_work = entry.chain_work;
-            return Ok(());
-        }
-
-        // On a side chain that is neither: the candidate is the parent's own fork.
-        let fork = self.cx.fork(parent).await?;
-
-        // Get LCA header by block hash
-        let base = self
-            .cx
-            .chain
-            .header(fork.lca)
-            .await?
-            .ok_or(ChainError::UnknownHeader)?;
-
-        // This LCA becomes candidate's best, and its headers are lca+1 … parent.
-        self.candidate = Candidate {
-            base: fork.lca,
-            base_height: base.height,
-            headers: fork.blocks,
-            chain_work: entry.chain_work,
-        };
-
-        Ok(())
-    }
-
     /// Validates and stores an answer, and adds it to the candidate.
     async fn add_headers(&mut self, headers: Vec<Header>) -> Result<Outcome<Event>, Error> {
         let full = headers.len() == MAX_HEADERS;
+
         if !headers.is_empty() {
             let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
 
@@ -312,8 +419,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 Err(error) => return Err(error.into()),
             };
 
-            self.candidate.headers.extend(hashes);
-            self.candidate.chain_work = validated.last_chain_work;
+            self.candidate
+                .extend(hashes.into_iter(), validated.last_chain_work);
         }
 
         if full {
@@ -326,38 +433,6 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         }
 
         Ok(Outcome::Event(Event::HeadersDone))
-    }
-
-    /// Returns how many of the candidate's headers are connected. A tip that is not one of them is
-    /// disconnected down to the base first.
-    async fn rewind_to_candidate(&self) -> Result<usize, Error> {
-        let mut tip = self.cx.chain.tip().await?;
-
-        if tip.hash == self.candidate.base {
-            return Ok(0);
-        }
-
-        // The base MUST belong to active chain, so any other tip is above it.
-        if tip.height.to_u32() <= self.candidate.base_height.to_u32() {
-            return Err(Error::Inconsistent {
-                machine: Self::NAME,
-                what: "base on the active chain",
-            });
-        }
-
-        let offset = (tip.height.to_u32() - self.candidate.base_height.to_u32()) as usize;
-
-        // Is tip in our candidate headers?
-        if self.candidate.headers.get(offset - 1) == Some(&tip.hash) {
-            return Ok(offset);
-        }
-
-        // Candidate creates a fork. Disconnect tip until it meets candidate base
-        while tip.hash != self.candidate.base {
-            tip = self.cx.chain.disconnect_tip().await?;
-        }
-
-        Ok(0)
     }
 
     /// A block invalid by consensus: the candidate is cut before it, and the sync peer fails
