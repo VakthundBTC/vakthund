@@ -1,18 +1,16 @@
-use bitcoin::block::{WitnessCommitment, compute_merkle_root};
-use bitcoin::script::ScriptExt as _;
+use std::collections::HashSet;
+
+use bitcoin::block::Header;
+use bitcoin::constants::{MAX_BLOCK_SIGOPS_COST, WITNESS_SCALE_FACTOR};
+use bitcoin::encoding::CompactSizeEncoder;
 use bitcoin::transaction::TransactionExt as _;
-use bitcoin::{Block, BlockHeight};
+use bitcoin::{Amount, Block, BlockHeight, OutPoint, Transaction, Weight};
 use interfaces::chain::{ChainError, RejectReason};
 
 use crate::consensus::Consensus;
 use crate::requests::StoreBlockRequest;
 use crate::state::State;
 use crate::tables::{Blocks, Headers};
-
-/// BIP141's commitment output: `OP_RETURN`, a 36-byte push and the commitment header.
-const WITNESS_COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
-/// Bitcoin Core's `MAX_BLOCK_SIGOPS_COST` divided by `WITNESS_SCALE_FACTOR`.
-const MAX_BLOCK_LEGACY_SIGOPS: usize = 80_000 / 4;
 
 /// `docs/modules/chain/README.md`, "Blocks": the checks, then one batch with the block and
 /// `has_block`, then the index.
@@ -29,8 +27,7 @@ pub fn store_block(
         .header(&hash)
         .ok_or(ChainError::UnknownHeader)?
         .height;
-    check_mutation(&state.consensus, &block, height)?;
-    check_block(&block)?;
+    check_block(&state.consensus, &block, height)?;
     // Held across the write, so no other call sees the store and the index disagree.
     let mut index = state.index.write().map_err(|_| ChainError::Stopped)?;
     let mut entry = index
@@ -55,124 +52,98 @@ pub fn store_block(
     Ok(())
 }
 
-/// Bitcoin Core's `IsBlockMutated`: the transactions do not match the header.
-fn check_mutation(
+/// Block structure, `CheckTransaction`, Merkle root and witness commitment checks
+/// (`docs/modules/chain/README.md`, "Blocks").
+fn check_block(
     consensus: &Consensus,
     block: &Block,
     height: BlockHeight,
 ) -> Result<(), ChainError> {
-    let (header, transactions) = block.as_parts();
-    match compute_merkle_root(transactions) {
-        Some(root) if root == header.merkle_root => {}
-        // Bitcoin Core's root of no transactions is zero; `CheckBlock` rejects the block.
-        None if transactions.is_empty() && header.merkle_root.to_byte_array() == [0; 32] => {}
-        // `None` here means duplicates (CVE-2012-2459). With a wrong root too, Bitcoin Core
-        // answers `bad-txnmrklroot`; both are mutations.
-        None if !transactions.is_empty() => {
-            return Err(ChainError::Mutated {
-                reason: RejectReason("bad-txns-duplicate".into()),
-            });
-        }
-        _ => {
-            return Err(ChainError::Mutated {
-                reason: RejectReason("bad-txnmrklroot".into()),
-            });
-        }
-    }
-    let Some(coinbase) = transactions.first().filter(|tx| tx.is_coinbase()) else {
-        // Without a coinbase, a 64-byte transaction can be an inner node of the merkle tree.
-        // `CheckBlock` rejects the block otherwise.
-        if transactions.iter().any(|tx| tx.base_size() == 64) {
-            return Err(ChainError::Mutated {
-                reason: RejectReason("bad-txns-64-byte".into()),
-            });
-        }
-        return Ok(());
+    let (_, transactions) = block.as_parts();
+    let Some((first, rest)) = transactions.split_first() else {
+        return Err(invalid("bad-blk-length"));
     };
-    // Bitcoin Core's `CheckWitnessMalleation`. The last matching output is the commitment.
-    let commitment = coinbase.outputs.iter().rev().find_map(|output| {
-        let payload = output
-            .script_pubkey
-            .as_bytes()
-            .strip_prefix(&WITNESS_COMMITMENT_PREFIX)?;
-        <[u8; 32]>::try_from(payload.get(..32)?).ok()
-    });
-    if let Some(commitment) = commitment.filter(|_| height >= consensus.segwit_height) {
-        let reserved = coinbase
-            .inputs
-            .first()
-            .filter(|input| input.witness.len() == 1)
-            .and_then(|input| input.witness.get(0))
-            .filter(|reserved| reserved.len() == 32)
-            .ok_or_else(|| ChainError::Mutated {
-                reason: RejectReason("bad-witness-nonce-size".into()),
-            })?;
-        let matches = block
-            .compute_witness_commitment(reserved)
-            .is_some_and(|(_, computed)| {
-                computed == WitnessCommitment::from_byte_array(commitment)
-            });
-        if !matches {
-            return Err(ChainError::Mutated {
-                reason: RejectReason("bad-witness-merkle-match".into()),
-            });
-        }
-        return Ok(());
+    if block_weight(transactions) > Weight::MAX_BLOCK.to_wu() {
+        return Err(invalid("bad-blk-weight"));
     }
-    // Witness data is allowed only under a commitment.
-    let has_witness = transactions
+    if !first.is_coinbase() {
+        return Err(invalid("bad-cb-missing"));
+    }
+    if rest.iter().any(|tx| tx.is_coinbase()) {
+        return Err(invalid("bad-cb-multiple"));
+    }
+    for tx in transactions {
+        check_transaction(tx)?;
+    }
+    if !block.check_merkle_root() {
+        return Err(invalid("bad-txnmrklroot"));
+    }
+    if height >= consensus.segwit_height {
+        if !block.check_witness_commitment().0 {
+            return Err(invalid("bad-witness-commitment"));
+        }
+    } else if transactions
         .iter()
-        .any(|tx| tx.inputs.iter().any(|input| !input.witness.is_empty()));
-    if has_witness {
-        return Err(ChainError::Mutated {
-            reason: RejectReason("unexpected-witness".into()),
-        });
+        .any(|tx| tx.inputs.iter().any(|input| !input.witness.is_empty()))
+    {
+        return Err(invalid("unexpected-witness"));
+    }
+    let sigop_cost = transactions.iter().fold(0usize, |cost, tx| {
+        cost.saturating_add(tx.total_sigop_cost(|_| None))
+    });
+    if sigop_cost > MAX_BLOCK_SIGOPS_COST as usize {
+        return Err(invalid("bad-blk-sigops"));
     }
     Ok(())
 }
 
-/// The rest of Bitcoin Core's `CheckBlock`. rust-bitcoin's decoder already rejects the block
-/// weight limit and every `CheckTransaction` failure except empty inputs.
-fn check_block(block: &Block) -> Result<(), ChainError> {
-    let (_, transactions) = block.as_parts();
-    let Some((first, rest)) = transactions.split_first() else {
-        return Err(ChainError::Consensus {
-            reason: RejectReason("bad-blk-length".into()),
-        });
-    };
-    if !first.is_coinbase() {
-        return Err(ChainError::Consensus {
-            reason: RejectReason("bad-cb-missing".into()),
-        });
+/// Bitcoin Core's `CheckTransaction` (individual output amounts are already bounded by `Amount`).
+fn check_transaction(tx: &Transaction) -> Result<(), ChainError> {
+    if tx.inputs.is_empty() {
+        return Err(invalid("bad-txns-vin-empty"));
     }
-    if rest.iter().any(|tx| tx.is_coinbase()) {
-        return Err(ChainError::Consensus {
-            reason: RejectReason("bad-cb-multiple".into()),
-        });
+    if tx.outputs.is_empty() {
+        return Err(invalid("bad-txns-vout-empty"));
     }
-    if transactions.iter().any(|tx| tx.inputs.is_empty()) {
-        return Err(ChainError::Consensus {
-            reason: RejectReason("bad-txns-vin-empty".into()),
-        });
-    }
-    let sigops: usize = transactions
+    tx.outputs
         .iter()
-        .map(|tx| {
-            let inputs = tx
-                .inputs
-                .iter()
-                .map(|input| input.script_sig.count_sigops_legacy());
-            let outputs = tx
-                .outputs
-                .iter()
-                .map(|output| output.script_pubkey.count_sigops_legacy());
-            inputs.chain(outputs).sum::<usize>()
-        })
-        .sum();
-    if sigops > MAX_BLOCK_LEGACY_SIGOPS {
-        return Err(ChainError::Consensus {
-            reason: RejectReason("bad-blk-sigops".into()),
-        });
+        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.amount))
+        .ok_or_else(|| invalid("bad-txns-txouttotal-toolarge"))?;
+    let mut seen = HashSet::with_capacity(tx.inputs.len());
+    if tx
+        .inputs
+        .iter()
+        .any(|input| !seen.insert(input.previous_output))
+    {
+        return Err(invalid("bad-txns-inputs-duplicate"));
+    }
+    if tx.is_coinbase() {
+        if !(2..=100).contains(&tx.inputs[0].script_sig.len()) {
+            return Err(invalid("bad-cb-length"));
+        }
+    } else if tx
+        .inputs
+        .iter()
+        .any(|input| input.previous_output == OutPoint::COINBASE_PREVOUT)
+    {
+        return Err(invalid("bad-txns-prevout-null"));
     }
     Ok(())
+}
+
+/// Consensus weight in weight units: non-witness header and tx count, plus each transaction's
+/// weight.
+fn block_weight(transactions: &[Transaction]) -> u64 {
+    let header_and_count = Header::SIZE + CompactSizeEncoder::encoded_size(transactions.len());
+    let mut weight = (header_and_count as u64).saturating_mul(WITNESS_SCALE_FACTOR as u64);
+    for tx in transactions {
+        weight = weight.saturating_add(tx.weight().to_wu());
+    }
+    weight
+}
+
+fn invalid(reason: &str) -> ChainError {
+    ChainError::InvalidBlock {
+        reason: RejectReason(reason.into()),
+    }
 }

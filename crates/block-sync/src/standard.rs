@@ -185,14 +185,9 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
                 return Ok(Outcome::Event(Event::CandidateDropped));
             };
             for block in blocks {
-                let hash = block.block_hash();
                 match self.cx.chain.store_block(block).await {
                     Ok(()) => {}
-                    Err(ChainError::Mutated { .. }) => {
-                        return Ok(Outcome::Event(Event::CandidateDropped));
-                    }
-                    Err(ChainError::Consensus { .. }) => {
-                        self.cx.invalid_blocks.insert(hash);
+                    Err(ChainError::InvalidBlock { .. }) => {
                         return Ok(Outcome::Event(Event::CandidateDropped));
                     }
                     Err(error) => return Err(error.into()),

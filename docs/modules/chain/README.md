@@ -115,29 +115,24 @@ has more work. On equal chain work the node keeps its current chain, as Bitcoin 
 
 ### Blocks
 
-Block checks run in three groups. The first two need only the block and run in `store_block`; the third needs the
-active chain and the UTXO set and runs in `connect_block`.
+Block checks run in two groups. The first needs only the block (and its height) and runs in `store_block`; the second
+needs the active chain and the UTXO set and runs in `connect_block`.
 
-#### Mutation checks
+#### Block structure and commitment checks
 
-Mutation checks correspond to Bitcoin Core's `IsBlockMutated`. A failure means the block's transactions do not match its
-header:
+Checks run in `store_block` (a rejection returns `invalid-block` and does not blacklist the block hash in `block-sync`):
 
-- Merkle root (`bad-txnmrklroot`), no duplicate transactions (`bad-txns-duplicate`);
-- BIP141 witness commitment (`bad-witness-merkle-match`, `bad-witness-nonce-size`, `unexpected-witness`).
+- non-empty block, block weight limit (4 000 000 WU), exactly one coinbase at position 0;
+- `CheckTransaction` for every transaction (non-empty inputs and outputs, output sum within `MAX_MONEY`, no duplicate
+  inputs, coinbase `scriptSig` 2..=100 bytes, no null prevout in non-coinbase transactions);
+- Merkle root and no duplicate transactions (`bad-txnmrklroot`);
+- BIP141 witness commitment from `segwit_height` onward (`bad-witness-commitment`), and no witness data before
+  `segwit_height` (`unexpected-witness`);
+- legacy sigop limit (`bad-blk-sigops`).
 
-#### Basic parameters validation
-
-The other checks correspond to Bitcoin Core's `CheckBlock`. A failure means the block is invalid by consensus:
-
-- size and weight limits, exactly one coinbase at position 0, `CheckTransaction` for every transaction, legacy sigop
-  limit.
-
-rust-bitcoin's block decoder already enforces the weight limit and every `CheckTransaction` rule except non-empty
-inputs, so `chain` runs only the rest. A block that breaks one of those rules never reaches `chain`: `net` cannot decode
-the `block` message and disconnects the peer ([net](../net/README.md)). Unlike Bitcoin Core, the block is therefore not
-marked invalid, and `block-sync` keeps requesting it from other peers. Such a block needs a header with valid proof of
-work, so only a miner can produce one; v0.1 accepts this gap.
+A block that fails decoding in `net` or fails `store_block` is not marked invalid in `block-sync`, so `block-sync` may
+request it from other peers. Only a block that passes `store_block` and fails `connect_block` is added to
+`invalid_blocks`; v0.1 accepts this gap.
 
 #### Check with context
 
@@ -184,19 +179,18 @@ A rejection (`not_connected`, `rejected`, `not_enough_work`) writes nothing.
 
 ### Blocks
 
-| Call            | Input      | Output                                                                       |
-|-----------------|------------|------------------------------------------------------------------------------|
-| `store_block`   | block      | `stored`, or `rejected {mutated, reason}`, or `rejected {consensus, reason}` |
-| `connect_block` | block hash | new tip, or `rejected {reason}`                                              |
-| `block`         | block hash | stored block, or not found                                                   |
+| Call            | Input      | Output                                                 |
+|-----------------|------------|--------------------------------------------------------|
+| `store_block`   | block      | `stored`, or `rejected {reason}`                       |
+| `connect_block` | block hash | new tip, or `rejected {reason}`                        |
+| `block`         | block hash | stored block, or not found                             |
 
 `store_block`:
 
 1. The block's header MUST be stored; otherwise `rejected {unknown-header}`.
-2. Run the mutation checks of the [block validation](#blocks). If one fails: `rejected {mutated, reason}` and nothing
-   is written.
-3. Run the other `CheckBlock` checks. If one fails: `rejected {consensus, reason}` and nothing is written.
-4. Store the block and set `has_block` in its header entry, in one batch
+2. Run the block structure and commitment checks ([block validation](#blocks)). If one fails: `rejected {reason}` and
+   nothing is written.
+3. Store the block and set `has_block` in its header entry, in one batch
    ([storage.md](../../architecture/storage.md#storing-a-block)). Storing a block that is already stored writes nothing
    and returns `stored`.
 
@@ -206,8 +200,7 @@ A rejection (`not_connected`, `rejected`, `not_enough_work`) writes nothing.
 2. The block MUST be stored; otherwise `rejected {no-block}`.
 3. The block's parent MUST be the tip block; otherwise `rejected {not-sequential}`.
 4. Read the block from `blocks` and run the contextual and UTXO checks of the [block validation](#blocks). If invalid:
-   `rejected {reason}` and nothing is written. Every such rejection is a consensus failure: the block passed the
-   mutation checks when it was stored.
+   `rejected {reason}` and nothing is written. Every such rejection is a consensus failure.
 5. Apply the block to the UTXO set and move the
    tip ([storage.md](../../architecture/storage.md#connecting-a-block-to-the-tip-block)).
 

@@ -188,11 +188,11 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 return Ok(self.fail(Failure::Temporary(Instant::now())));
             };
             for block in blocks {
-                let hash = block.block_hash();
                 match self.cx.chain.store_block(block).await {
                     Ok(()) => {}
-                    Err(ChainError::Mutated { .. }) => return Ok(self.fail(Failure::Permanent)),
-                    Err(ChainError::Consensus { .. }) => return self.invalid_block(hash).await,
+                    Err(ChainError::InvalidBlock { .. }) => {
+                        return Ok(self.fail(Failure::Permanent));
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }

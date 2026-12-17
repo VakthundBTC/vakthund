@@ -61,9 +61,9 @@ pub enum ChainError {
     NoBlock,
     #[error("block's parent is not the tip block")]
     NotSequential,
-    /// The block's transactions do not match its header.
-    #[error("block is mutated: {reason}")]
-    Mutated { reason: RejectReason },
+    /// The block failed the checks in `store_block`.
+    #[error("block is invalid: {reason}")]
+    InvalidBlock { reason: RejectReason },
     #[error("block is invalid by consensus: {reason}")]
     Consensus { reason: RejectReason },
     #[error("genesis block cannot be disconnected")]
@@ -106,15 +106,15 @@ pub trait Chain: Send + Sync {
         height: BlockHeight,
     ) -> impl Future<Output = Result<Option<HeaderEntry>, ChainError>> + Send;
 
-    /// Runs the mutation and basic checks. Storing an already stored block succeeds.
+    /// Runs the block structure, Merkle root and witness commitment checks. Storing an already
+    /// stored block succeeds.
     ///
-    /// Errors: `UnknownHeader`, `Mutated`, `Consensus`.
+    /// Errors: `UnknownHeader`, `InvalidBlock`.
     fn store_block(&self, block: Block) -> impl Future<Output = Result<(), ChainError>> + Send;
 
     /// Runs the checks with context and moves the tip to the block. Returns the new tip.
     ///
-    /// Errors: `UnknownHeader`, `NoBlock`, `NotSequential`, `Consensus`. `Consensus` here is
-    /// always a consensus failure: the block passed the mutation checks when it was stored.
+    /// Errors: `UnknownHeader`, `NoBlock`, `NotSequential`, `Consensus`.
     fn connect_block(
         &self,
         hash: BlockHash,

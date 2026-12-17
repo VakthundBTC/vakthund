@@ -12,8 +12,8 @@ states and their failure handling are specified in the
 `NODE_WITNESS` and that have not failed permanently. It prefers a peer that has not failed; otherwise it takes the one
 whose temporary failure is the oldest. If there is none, it waits a second and looks again.
 
-A peer fails permanently when it sends invalid headers, a mutated block or a block invalid by consensus, and is never
-chosen again during this IBD. Every other failure is temporary: a request failed `sync_peer_attempts` times, or the peer
+A peer fails permanently when it sends invalid headers, a block rejected by `store_block`, or a block rejected by
+`connect_block`, and is never chosen again during this IBD. Every other failure is temporary: a request failed `sync_peer_attempts` times, or the peer
 disconnected ([failed requests](../modules/block-sync/state-machines.md#failed-requests)), or its chain is behind: no
 more chain work than `minimum_chain_work`. When the sync peer fails, `block-sync` chooses another one and continues
 from what is stored.
@@ -62,12 +62,12 @@ Blocks are downloaded in the order of the headers
    the block where they leave the active chain. The tip is briefly lower; nothing else runs during IBD.
 2. `block-sync` calls `net.get_blocks` for the sync peer with the next `blocks_per_request` blocks after the tip. Blocks
    which are already stored (`has_block`) are not requested.
-3. `block-sync` calls `chain.store_block` with each received block. Mutated: a permanent failure of the sync
-   peer. Invalid by consensus: the block is added to the
+3. `block-sync` calls `chain.store_block` with each received block. Rejected: a permanent failure of the sync peer (the
+   block hash is not added to `invalid_blocks`).
+4. While the block after the tip is stored, `block-sync` calls `chain.connect_block` with its hash, and the tip moves to
+   it. Rejected by consensus: the block is added to the
    [invalid blocks](../modules/block-sync/state-machines.md#invalid-blocks), the headers after it are dropped, and the
    sync peer fails permanently.
-4. While the block after the tip is stored, `block-sync` calls `chain.connect_block` with its hash, and the tip moves to
-   it. A rejection is handled as a block invalid by consensus.
 5. `block-sync` requests the next `blocks_per_request` blocks, until the last block of the downloaded headers is
    connected. Then IBD is done and `block-sync` enters standard mode.
 
@@ -87,8 +87,8 @@ sequenceDiagram
     BS ->> C: chain.store_block(block), for each block
     alt stored
         C -->> BS: stored
-    else mutated or invalid
-        C -->> BS: rejected {mutated | consensus, reason}
+    else rejected
+        C -->> BS: rejected {reason}
         Note over BS: the sync peer fails permanently
     end
     loop while the block after the tip is stored

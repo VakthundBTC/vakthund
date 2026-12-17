@@ -21,7 +21,7 @@ A reorg proceeds as follows, with k = tip − height(A):
 2. `block-sync` downloads the blocks (A+1)..B, still in standard mode
    ([DownloadBlocks](../modules/block-sync/state-machines.md#downloadblocks)): blocks that are already stored are not
    requested; the others are requested from the peer that announced B with `net.get_blocks`, `blocks_per_request` at a
-   time, and each received block is stored with `chain.store_block`. A mutated or invalid block, or a request that
+   time, and each received block is stored with `chain.store_block`. A rejected block, or a request that
    failed `sync_peer_attempts` times ([failed requests](../modules/block-sync/state-machines.md#failed-requests)), drops
    the reorg: the headers and the blocks stored so far stay, nothing else changes.
 3. When every block of (A+1)..B is stored, `block-sync` enters reorg mode with A and the blocks (A+1)..B. The tip has
@@ -52,7 +52,7 @@ sequenceDiagram
         N -->> BS: blocks
         Note over BS: timeout or notfound — request again.<br/>Failed sync_peer_attempts times — drop the reorg
         BS ->> C: chain.store_block(block), for each block
-        C -->> BS: stored, or rejected {mutated | consensus, reason}
+        C -->> BS: stored, or rejected {reason}
     end
     Note over BS: every block of the alternative chain is stored: reorg mode
     loop k times
