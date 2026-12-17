@@ -385,15 +385,15 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         if !headers.is_empty() {
             let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
 
-            let validated = match self.cx.chain.store_headers(headers.clone(), None).await {
-                Ok(validated) => validated,
+            match self.cx.chain.store_headers(headers.clone(), None).await {
+                Ok(..) => self.candidate.extend(hashes.into_iter()),
+
                 Err(ChainError::InvalidHeader { .. } | ChainError::NotConnected) => {
                     return Ok(self.fail(Failure::Permanent));
                 }
+
                 Err(error) => return Err(error.into()),
             };
-
-            self.candidate.extend(hashes.into_iter());
         }
 
         if full {
