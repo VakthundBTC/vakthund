@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use bitcoin::hashes::sha256;
 use bitcoin_p2p_messages::ServiceFlags;
 use interfaces::net::{PeerFeatures, PeerId};
-use store::{DecodeError, Profile, Table};
+use store::{DecodeError, Table, TableSpec};
 
 pub struct PeerList;
 
@@ -26,8 +26,12 @@ pub fn peer_id(address: &SocketAddr) -> PeerId {
 }
 
 impl Table for PeerList {
-    const NAME: &'static str = "peer-list";
-    const PROFILE: Profile = Profile::PointLookup;
+    const SPEC: TableSpec = TableSpec {
+        name: "peer-list",
+        bloom_filter: Some(10.0),
+        blob_files: false,
+        block_cache: true,
+    };
     type Key = SocketAddr;
     type Value = PeerRecord;
 

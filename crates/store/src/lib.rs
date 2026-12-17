@@ -4,21 +4,24 @@
 
 use std::path::Path;
 
-use rocksdb::{BlockBasedOptions, ColumnFamily, ColumnFamilyDescriptor, DB, IteratorMode, Options};
+use rocksdb::{
+    BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DB, IteratorMode, Options,
+    WriteBatch,
+};
 
-/// Tuning profiles of `docs/architecture/storage.md`, "Engine".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    /// Bloom filter.
-    PointLookup,
-    /// Blob files.
-    LargeValues,
-    Sequential,
+/// A table and its tuning (`docs/architecture/storage.md`, "Engine").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableSpec {
+    pub name: &'static str,
+    /// Bits per key of a bloom filter.
+    pub bloom_filter: Option<f64>,
+    pub blob_files: bool,
+    /// The store's shared block cache; `false` caches nothing.
+    pub block_cache: bool,
 }
 
 pub trait Table {
-    const NAME: &'static str;
-    const PROFILE: Profile;
+    const SPEC: TableSpec;
     type Key;
     type Value;
 
@@ -29,21 +32,6 @@ pub trait Table {
 }
 
 pub type Entry<T> = (<T as Table>::Key, <T as Table>::Value);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableSpec {
-    pub name: &'static str,
-    pub profile: Profile,
-}
-
-impl TableSpec {
-    pub fn of<T: Table>() -> Self {
-        Self {
-            name: T::NAME,
-            profile: T::PROFILE,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -67,16 +55,37 @@ pub struct Store {
 }
 
 impl Store {
-    /// Creates the directory and the tables if missing.
-    pub fn open(path: &Path, tables: &[TableSpec]) -> Result<Self, StoreError> {
+    /// Creates the directory and the tables if missing. The tables share one block cache of
+    /// `cache_mib`; `None` keeps the RocksDB default.
+    pub fn open(
+        path: &Path,
+        tables: &[TableSpec],
+        cache_mib: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.create_missing_column_families(true);
+        let cache = cache_mib.map(|mib| {
+            let bytes = mib.saturating_mul(1024 * 1024);
+            Cache::new_lru_cache(usize::try_from(bytes).unwrap_or(usize::MAX))
+        });
         let tables = tables
             .iter()
-            .map(|table| ColumnFamilyDescriptor::new(table.name, tuning(table.profile)));
+            .map(|table| ColumnFamilyDescriptor::new(table.name, tuning(table, cache.as_ref())));
         let db = DB::open_cf_descriptors(&options, path, tables)?;
         Ok(Self { db })
+    }
+
+    pub fn get<T: Table>(&self, key: &T::Key) -> Result<Option<T::Value>, StoreError> {
+        let table = self.table::<T>()?;
+        let Some(bytes) = self.db.get_pinned_cf(table, T::encode_key(key))? else {
+            return Ok(None);
+        };
+        let value = T::decode_value(&bytes).map_err(|error| StoreError::Decode {
+            table: T::SPEC.name,
+            error,
+        })?;
+        Ok(Some(value))
     }
 
     pub fn put<T: Table>(&self, key: &T::Key, value: &T::Value) -> Result<(), StoreError> {
@@ -93,6 +102,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn batch(&self) -> Batch<'_> {
+        Batch {
+            store: self,
+            batch: WriteBatch::default(),
+        }
+    }
+
     pub fn load_all<T: Table>(&self) -> Result<Vec<Entry<T>>, StoreError> {
         let table = self.table::<T>()?;
         self.db
@@ -100,7 +116,7 @@ impl Store {
             .map(|entry| {
                 let (key, value) = entry?;
                 let decode = |error| StoreError::Decode {
-                    table: T::NAME,
+                    table: T::SPEC.name,
                     error,
                 };
                 let key = T::decode_key(&key).map_err(decode)?;
@@ -112,21 +128,52 @@ impl Store {
 
     fn table<T: Table>(&self) -> Result<&ColumnFamily, StoreError> {
         self.db
-            .cf_handle(T::NAME)
-            .ok_or(StoreError::NoTable(T::NAME))
+            .cf_handle(T::SPEC.name)
+            .ok_or(StoreError::NoTable(T::SPEC.name))
     }
 }
 
-fn tuning(profile: Profile) -> Options {
-    let mut options = Options::default();
-    match profile {
-        Profile::PointLookup => {
-            let mut table = BlockBasedOptions::default();
-            table.set_bloom_filter(10.0, false);
-            options.set_block_based_table_factory(&table);
-        }
-        Profile::LargeValues => options.set_enable_blob_files(true),
-        Profile::Sequential => {}
+/// Puts and deletes on the tables of one store, applied all or nothing by [`Batch::write`].
+/// Dropping a batch without writing it writes nothing.
+pub struct Batch<'a> {
+    store: &'a Store,
+    batch: WriteBatch,
+}
+
+impl Batch<'_> {
+    pub fn put<T: Table>(&mut self, key: &T::Key, value: &T::Value) -> Result<(), StoreError> {
+        let table = self.store.table::<T>()?;
+        self.batch
+            .put_cf(table, T::encode_key(key), T::encode_value(value));
+        Ok(())
     }
+
+    /// Deleting a missing key is not an error.
+    pub fn delete<T: Table>(&mut self, key: &T::Key) -> Result<(), StoreError> {
+        let table = self.store.table::<T>()?;
+        self.batch.delete_cf(table, T::encode_key(key));
+        Ok(())
+    }
+
+    pub fn write(self) -> Result<(), StoreError> {
+        self.store.db.write(self.batch)?;
+        Ok(())
+    }
+}
+
+fn tuning(spec: &TableSpec, cache: Option<&Cache>) -> Options {
+    let mut table = BlockBasedOptions::default();
+    if let Some(bits) = spec.bloom_filter {
+        table.set_bloom_filter(bits, false);
+    }
+    match (spec.block_cache, cache) {
+        (true, Some(cache)) => table.set_block_cache(cache),
+        (true, None) => {}
+        // Without a cache set, RocksDB would create one for the table.
+        (false, _) => table.disable_cache(),
+    }
+    let mut options = Options::default();
+    options.set_enable_blob_files(spec.blob_files);
+    options.set_block_based_table_factory(&table);
     options
 }
