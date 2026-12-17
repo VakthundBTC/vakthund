@@ -25,10 +25,4 @@ pub enum Error {
     /// A call to `net` that is not a request to a peer.
     #[error("net: {0}")]
     Net(#[from] NetError),
-    /// A machine found its own data inconsistent: a bug.
-    #[error("{machine} machine: {what}")]
-    Inconsistent {
-        machine: &'static str,
-        what: &'static str,
-    },
 }
