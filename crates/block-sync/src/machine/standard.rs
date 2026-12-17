@@ -175,7 +175,7 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         let mut end = begin;
 
         let batch_size = min(
-            self.ctx.settings.blocks_per_request,
+            self.ctx.config.blocks_per_request,
             self.blocks_to_download.len() - begin,
         );
 

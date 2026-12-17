@@ -4,22 +4,15 @@
 use std::collections::{HashMap, HashSet};
 
 use bitcoin::block::Header;
-use bitcoin::{Block, BlockHash, Work};
+use bitcoin::{Block, BlockHash, Network, Work};
 use interfaces::chain::Chain;
 use interfaces::net::{Net, NetError, PeerId};
 
+use crate::config::BlockSyncConfig;
 use crate::machine::Input;
 
-/// The settings of `block-sync`, from its config and the network.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Settings {
-    pub sync_peer_attempts: u32,
-    pub blocks_per_request: usize,
-    pub minimum_chain_work: Work,
-}
-
-/// What every machine shares: the `net` and `chain` calls, the settings, the invalid blocks and
-/// the input. Owned by the current machine.
+/// What every machine shares: the `net` and `chain` calls, the config, the invalid blocks and the
+/// input. Owned by the current machine.
 pub struct Context<N, C> {
     pub(crate) net: N,
     pub(crate) chain: C,
@@ -27,7 +20,8 @@ pub struct Context<N, C> {
     pub(crate) invalid_blocks: HashSet<BlockHash>,
     /// Put by the loop for an action that waits; the action takes it when it runs again.
     pub(crate) input: Option<Input>,
-    pub(crate) settings: Settings,
+    pub(crate) config: BlockSyncConfig,
+    pub(crate) network: Network,
 }
 
 /// A machine that owns the context. The loop reaches the context through it to give an input,
@@ -40,14 +34,19 @@ pub trait ContextHolder<N, C> {
 }
 
 impl<N: Net, C: Chain> Context<N, C> {
-    pub fn new(net: N, chain: C, settings: Settings) -> Self {
+    pub fn new(net: N, chain: C, config: &BlockSyncConfig, network: Network) -> Self {
         Self {
             net,
             chain,
             invalid_blocks: HashSet::new(),
             input: None,
-            settings,
+            config: config.clone(),
+            network,
         }
+    }
+
+    pub(crate) fn minimum_chain_work(&self) -> Work {
+        self.config.minimum_chain_work(self.network)
     }
 
     /// `net.get_headers`, tried again after a timeout until `sync_peer_attempts` tries
@@ -59,7 +58,7 @@ impl<N: Net, C: Chain> Context<N, C> {
         locator: Vec<BlockHash>,
         stop: BlockHash,
     ) -> Option<Vec<Header>> {
-        for _ in 0..self.settings.sync_peer_attempts {
+        for _ in 0..self.config.sync_peer_attempts {
             match self.net.get_headers(peer, locator.clone(), stop).await {
                 Ok(headers) => return Some(headers),
                 Err(NetError::Timeout) => {}
@@ -79,7 +78,7 @@ impl<N: Net, C: Chain> Context<N, C> {
         hashes: Vec<BlockHash>,
     ) -> Option<Vec<Block>> {
         let mut received = HashMap::new();
-        for _ in 0..self.settings.sync_peer_attempts {
+        for _ in 0..self.config.sync_peer_attempts {
             let missing: Vec<BlockHash> = hashes
                 .iter()
                 .filter(|hash| !received.contains_key(*hash))
