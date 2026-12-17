@@ -19,6 +19,8 @@ use crate::machine::{Mode, Outcome, StateMachine, Until};
 const MAX_HEADERS: usize = 2000;
 /// How long ChoosePeer waits before it looks for a peer again.
 const PEER_WAIT: Duration = Duration::from_secs(1);
+/// The stop hash of a `getheaders` that asks for as many headers as allowed.
+const ZERO_HASH: BlockHash = BlockHash::from_byte_array([0; 32]);
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum State {
@@ -446,9 +448,6 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         Outcome::Event(Event::SyncPeerFailed)
     }
 }
-
-/// The stop hash of a `getheaders` that asks for as many headers as allowed.
-const ZERO_HASH: BlockHash = BlockHash::from_byte_array([0; 32]);
 
 impl<N: Net, C: Chain> StateMachine for IbdMachine<N, C> {
     const NAME: &'static str = "IBD";
