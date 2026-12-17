@@ -7,10 +7,10 @@ use interfaces::queue::RoutedMessage;
 use std::future::Future;
 use std::time::Duration;
 
+use crate::context::{Context, ContextHolder};
 use crate::error::Error;
 use crate::machine::ibd::IbdMachine;
 
-use crate::context::{Context, ContextHolder};
 use reorg::ReorgMachine;
 use standard::StandardMachine;
 
