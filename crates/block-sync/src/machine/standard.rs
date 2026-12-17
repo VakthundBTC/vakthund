@@ -173,7 +173,7 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         })?;
 
         let mut batch = Vec::new();
-        while batch.len() < self.ctx.settings.blocks_per_request
+        while batch.len() < self.ctx.config.blocks_per_request
             && let Some(&hash) = download.fork.blocks.get(download.next)
         {
             download.next += 1;

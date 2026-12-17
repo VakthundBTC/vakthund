@@ -314,7 +314,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         let mut end = begin;
 
         let batch_size = min(
-            self.ctx.settings.blocks_per_request,
+            self.ctx.config.blocks_per_request,
             self.candidate.headers.len() - begin,
         );
 
@@ -403,7 +403,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             .ok_or(ChainError::UnknownHeader)?
             .chain_work;
 
-        if last_chain_work <= self.ctx.settings.minimum_chain_work {
+        if last_chain_work <= self.ctx.minimum_chain_work() {
             // The sync peer is behind.
             return Ok(self.fail_temporary());
         }

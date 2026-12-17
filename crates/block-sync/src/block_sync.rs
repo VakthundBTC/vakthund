@@ -7,7 +7,7 @@ use interfaces::chain::Chain;
 use interfaces::net::Net;
 
 use crate::config::BlockSyncConfig;
-use crate::context::{Context, Settings};
+use crate::context::Context;
 use crate::error::Error;
 use crate::machine::{Input, Machine, Mode, Outcome, Until};
 use crate::queue::QueueReceiver;
@@ -19,16 +19,9 @@ pub struct BlockSync<N, C> {
 }
 
 impl<N: Net, C: Chain> BlockSync<N, C> {
-    /// The context with the settings of `config` for `network`, and no invalid blocks yet.
     pub fn new(net: N, chain: C, config: &BlockSyncConfig, network: Network) -> Self {
-        let settings = Settings {
-            sync_peer_attempts: config.sync_peer_attempts,
-            blocks_per_request: config.blocks_per_request,
-            minimum_chain_work: config.minimum_chain_work(network),
-        };
-
         Self {
-            ctx: Context::new(net, chain, settings),
+            ctx: Context::new(net, chain, config, network),
         }
     }
 
@@ -39,8 +32,7 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
 
         let mut mode = Mode::Standard;
 
-        if tip.height == BlockHeight::ZERO || tip.chain_work < self.ctx.settings.minimum_chain_work
-        {
+        if tip.height == BlockHeight::ZERO || tip.chain_work < self.ctx.minimum_chain_work() {
             mode = Mode::Ibd;
         }
 
