@@ -1,11 +1,12 @@
 //! The context of the machines (`docs/modules/block-sync/state-machines.md`, "Context"): what an
 //! action reads and calls. It passes from machine to machine on a mode change.
 
+use std::collections::{HashMap, HashSet};
+
 use bitcoin::block::Header;
 use bitcoin::{Block, BlockHash, Work};
 use interfaces::chain::Chain;
 use interfaces::net::{Net, NetError, PeerId};
-use std::collections::{HashMap, HashSet};
 
 use crate::machine::Input;
 

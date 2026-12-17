@@ -379,7 +379,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         if !headers.is_empty() {
             let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
 
-            match self.ctx.chain.store_headers(headers.clone(), None).await {
+            match self.ctx.chain.store_headers(headers, None).await {
                 Ok(..) => self.candidate.extend(hashes),
 
                 Err(ChainError::InvalidHeader { .. } | ChainError::NotConnected) => {

@@ -1,18 +1,18 @@
 //! How a machine runs (`docs/modules/block-sync/state-machines.md`, "Actions and transitions").
 
+use std::future::Future;
+use std::time::Duration;
+
 use bitcoin::BlockHash;
 use interfaces::chain::Chain;
 use interfaces::net::Net;
 use interfaces::queue::RoutedMessage;
-use std::future::Future;
-use std::time::Duration;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
 use crate::machine::ibd::IbdMachine;
-
-use reorg::ReorgMachine;
-use standard::StandardMachine;
+use crate::machine::reorg::ReorgMachine;
+use crate::machine::standard::StandardMachine;
 
 mod ibd;
 mod reorg;
