@@ -138,10 +138,12 @@ impl Candidate {
 
 pub struct IbdMachine<N, C> {
     ctx: Context<N, C>,
-    state: State,
     candidate: Candidate,
     failures: HashMap<PeerId, Failure>,
     sync_peer: Option<PeerId>,
+
+    /// State machine state
+    state: State,
 }
 
 impl<N: Net, C: Chain> IbdMachine<N, C> {

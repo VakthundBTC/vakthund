@@ -47,7 +47,6 @@ struct Download {
 
 pub struct StandardMachine<N, C> {
     ctx: Context<N, C>,
-    state: State,
     /// The peer of the announcement being followed; set by Idle.
     peer: Option<PeerId>,
     /// CheckingHeader's announced headers.
@@ -57,6 +56,9 @@ pub struct StandardMachine<N, C> {
     /// DownloadHeaders' headers collected.
     collected: Vec<Header>,
     download: Option<Download>,
+
+    /// State machine state
+    state: State,
 }
 
 impl<N: Net, C: Chain> StandardMachine<N, C> {
