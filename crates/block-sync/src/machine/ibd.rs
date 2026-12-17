@@ -12,10 +12,8 @@ use interfaces::net::{Net, PeerId, PeerState};
 
 use crate::context::{Context, ContextHolder};
 use crate::machine::{Mode, Outcome, StateMachine, Until};
-use crate::{Error, locator_heights};
+use crate::{Error, MAX_HEADERS, locator_heights};
 
-/// Headers in one `headers` message.
-const MAX_HEADERS: usize = 2000;
 /// How long ChoosePeer waits before it looks for a peer again.
 const PEER_WAIT: Duration = Duration::from_secs(1);
 /// The stop hash of a `getheaders` that asks for as many headers as allowed.
@@ -334,14 +332,12 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 if batch.len() >= batch_size {
                     break; // Can not download more, stop iterating
                 }
-                // otherwise - add to the batch
                 batch.push(hash);
             }
 
             end += 1;
         }
 
-        // Download blocks
         if !batch.is_empty() {
             let Some(blocks) = self.ctx.get_blocks(self.peer()?, batch).await else {
                 return Ok(self.fail_temporary());

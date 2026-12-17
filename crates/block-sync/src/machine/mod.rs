@@ -77,7 +77,9 @@ pub trait StateMachine {
                     state: from.into(),
                     event: event.into(),
                 })?;
+
                 self.set_state(to);
+
                 Ok(Outcome::Event(Transition {
                     machine: Self::NAME,
                     from: from.into(),
