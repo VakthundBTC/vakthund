@@ -20,9 +20,10 @@ from what is stored.
 
 ## Downloading headers
 
-1. `block-sync` calls `net.get_headers` for the sync peer with the last header downloaded so far, if any, followed by a
-   full locator of the active chain ([block locator](mode-standard.md#block-locator)). The parent of the first header in
-   the answer is where the peer's chain leaves ours.
+1. `block-sync` calls `net.get_headers` for the sync peer with a full locator of the headers downloaded so far,
+   continued on the active chain below them ([block locator](mode-standard.md#block-locator)). The parent of the first
+   header in the answer is where the peer's chain meets them: the headers downloaded after it are dropped, and the
+   answer continues from it.
 2. It validates and stores each answer with `chain.store_headers`, without `min_chain_work`, then calls
    `net.get_headers` again with the last header received.
 3. It continues until an answer has fewer than 2000 headers: the peer has no more.

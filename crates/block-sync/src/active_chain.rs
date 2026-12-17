@@ -63,7 +63,7 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
 
 /// As Core's `GetLocator`: the tip, the 10 heights before it, then steps that double, ending
 /// with genesis. For 1000: 1000, 999, ..., 990, 988, 984, 976, 960, 928, 864, 736, 480, 0.
-fn locator_heights(tip: u32) -> Vec<u32> {
+pub(crate) fn locator_heights(tip: u32) -> Vec<u32> {
     let mut heights = Vec::new();
     let mut height = tip;
     let mut step = 1u32;
