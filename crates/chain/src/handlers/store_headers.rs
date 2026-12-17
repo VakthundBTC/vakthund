@@ -29,28 +29,29 @@ pub fn store_headers(
         .map_err(|error| ChainError::Clock(error.to_string()))?;
     let now = i64::try_from(since_epoch.as_secs())
         .map_err(|error| ChainError::Clock(error.to_string()))?;
-    // Held across the checks and the write, so no other call sees the store and the index
-    // disagree.
-    let mut index = state.index.write().map_err(|_| ChainError::Stopped)?;
     let first = headers.first().ok_or_else(|| ChainError::InvalidHeader {
         index: 0,
         reason: RejectReason("no-headers".into()),
     })?;
-    let parent = index
-        .header(&first.prev_blockhash)
-        .ok_or(ChainError::NotConnected)?
-        .clone();
-    let first_height = BlockHeight::from_u32(parent.height.to_u32() + 1);
-    let mut ctx = HeaderValidationContext::new(
-        &state.consensus,
-        &index,
-        (first.prev_blockhash, parent),
-        now,
-    );
-    for (position, header) in headers.iter().enumerate() {
-        ctx.add_header(header, position)?;
-    }
-    let branch = ctx.into_branch();
+    // Only the single ordinary worker writes headers, so a read lock is enough for validation.
+    let (first_height, branch) = {
+        let index = state.index.read().map_err(|_| ChainError::Stopped)?;
+        let parent = index
+            .header(&first.prev_blockhash)
+            .ok_or(ChainError::NotConnected)?
+            .clone();
+        let first_height = BlockHeight::from_u32(parent.height.to_u32() + 1);
+        let mut ctx = HeaderValidationContext::new(
+            &state.consensus,
+            &index,
+            (first.prev_blockhash, parent),
+            now,
+        );
+        for (position, header) in headers.iter().enumerate() {
+            ctx.add_header(header, position)?;
+        }
+        (first_height, ctx.into_branch())
+    };
     let (last_height, last_chain_work) = branch
         .last()
         .map(|(_, last)| (last.height, last.chain_work))
@@ -60,17 +61,21 @@ pub fn store_headers(
     {
         return Err(ChainError::NotEnoughWork(last_chain_work));
     }
-    let mut batch = state.store.batch();
-    for (hash, entry) in branch.iter().skip(1) {
+    if branch.len() > 1 {
+        let mut batch = state.store.batch();
+        for (hash, entry) in branch.iter().skip(1) {
+            batch
+                .put::<Headers>(hash, entry)
+                .map_err(|error| ChainError::Storage(error.to_string()))?;
+        }
+        // Held across the write, so no other call sees the store and the index disagree.
+        let mut index = state.index.write().map_err(|_| ChainError::Stopped)?;
         batch
-            .put::<Headers>(hash, entry)
+            .write()
             .map_err(|error| ChainError::Storage(error.to_string()))?;
-    }
-    batch
-        .write()
-        .map_err(|error| ChainError::Storage(error.to_string()))?;
-    for (hash, entry) in branch.into_iter().skip(1) {
-        index.insert_header(hash, entry);
+        for (hash, entry) in branch.into_iter().skip(1) {
+            index.insert_header(hash, entry);
+        }
     }
     Ok(ValidatedHeaders {
         first_height,
