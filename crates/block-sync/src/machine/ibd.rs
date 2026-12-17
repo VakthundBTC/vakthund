@@ -10,10 +10,9 @@ use bitcoin_p2p_messages::ServiceFlags;
 use interfaces::chain::{Chain, ChainError, Tip};
 use interfaces::net::{Net, PeerId, PeerState};
 
-use crate::active_chain::locator_heights;
-use crate::block_sync::BlockSync;
-use crate::error::Error;
+use crate::context::{Context, ContextHolder};
 use crate::machine::{Mode, Outcome, StateMachine, Until};
+use crate::{Error, locator_heights};
 
 /// Headers in one `headers` message.
 const MAX_HEADERS: usize = 2000;
@@ -138,7 +137,7 @@ impl Candidate {
 }
 
 pub struct IbdMachine<N, C> {
-    cx: BlockSync<N, C>,
+    ctx: Context<N, C>,
     state: State,
     candidate: Candidate,
     failures: HashMap<PeerId, Failure>,
@@ -146,24 +145,17 @@ pub struct IbdMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> IbdMachine<N, C> {
-    pub async fn new(cx: BlockSync<N, C>) -> Result<Self, Error> {
-        let tip = cx.chain.tip().await?;
+    /// Starts in ChoosePeer, with the tip as the candidate's base.
+    pub async fn new(ctx: Context<N, C>) -> Result<Self, Error> {
+        let tip = ctx.chain.tip().await?;
 
         Ok(Self {
-            cx,
+            ctx,
             state: State::ChoosePeer,
             failures: HashMap::new(),
             candidate: tip.into(),
             sync_peer: None,
         })
-    }
-
-    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
-        &mut self.cx
-    }
-
-    pub fn into_context(self) -> BlockSync<N, C> {
-        self.cx
     }
 
     /// ChoosePeer: picks the sync peer among the connected peers with `NODE_NETWORK` and
@@ -172,7 +164,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// `PEER_WAIT` and runs again.
     async fn choose_peer(&mut self) -> Result<Outcome<Event>, Error> {
         let peers = self
-            .cx
+            .ctx
             .net
             .get_peers(
                 Some(PeerState::Connected),
@@ -235,7 +227,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             let hash = if let Some(hash) = self.candidate.header_by_height(height) {
                 hash
             } else {
-                self.cx
+                self.ctx
                     .chain
                     .header_at(BlockHeight::from_u32(height))
                     .await?
@@ -247,7 +239,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             locator.push(hash);
         }
 
-        let Some(headers) = self.cx.get_headers(self.peer()?, locator, ZERO_HASH).await else {
+        let Some(headers) = self.ctx.get_headers(self.peer()?, locator, ZERO_HASH).await else {
             return Ok(self.fail_temporary());
         };
 
@@ -256,14 +248,14 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             let parent = first.prev_blockhash;
             // Must be stored as it either from active chain or candidate headers
             let entry = self
-                .cx
+                .ctx
                 .chain
                 .header(parent)
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
 
-            // The base or one of the candidate's headers: keep the candidate up to it. Otherwise, an
-            // active-chain block below the base: the candidate restarts there.
+            // The base or one of the candidate's headers: keep the candidate up to it. Otherwise,
+            // an active-chain block below the base: the candidate restarts there.
             if !self.candidate.cut_after(parent, entry.height) {
                 self.candidate = Candidate::new(parent, entry.height);
             }
@@ -284,7 +276,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         let last = self.candidate.last();
 
         let Some(headers) = self
-            .cx
+            .ctx
             .get_headers(self.peer()?, vec![last], ZERO_HASH)
             .await
         else {
@@ -305,14 +297,14 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// Assumes the base is on the active chain and that every candidate header is stored.
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
         // where the tip is compared to our candidate headers
-        let tip = self.cx.chain.tip().await?;
+        let tip = self.ctx.chain.tip().await?;
 
         // check two cases: tip is among candidate headers or candidate base points to earlier fork
         let begin = if let Some(offset) = self.candidate.position(tip.hash, tip.height) {
             offset
         } else {
             // Candidate creates a fork. Disconnect tip until it meets candidate base
-            while self.cx.chain.disconnect_tip().await?.hash != self.candidate.base {}
+            while self.ctx.chain.disconnect_tip().await?.hash != self.candidate.base {}
             0
         };
 
@@ -322,7 +314,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         let mut end = begin;
 
         let batch_size = min(
-            self.cx.settings.blocks_per_request,
+            self.ctx.settings.blocks_per_request,
             self.candidate.headers.len() - begin,
         );
 
@@ -330,7 +322,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
 
         while let Some(&hash) = self.candidate.headers.get(end) {
             let entry = self
-                .cx
+                .ctx
                 .chain
                 .header(hash)
                 .await?
@@ -349,13 +341,13 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
 
         // Download blocks
         if !batch.is_empty() {
-            let Some(blocks) = self.cx.get_blocks(self.peer()?, batch).await else {
+            let Some(blocks) = self.ctx.get_blocks(self.peer()?, batch).await else {
                 return Ok(self.fail_temporary());
             };
 
             for block in blocks {
                 let hash = block.block_hash();
-                match self.cx.chain.store_block(block).await {
+                match self.ctx.chain.store_block(block).await {
                     Ok(()) => {}
                     Err(ChainError::Mutated { .. }) => return Ok(self.fail(Failure::Permanent)),
                     Err(ChainError::Consensus { .. }) => return self.invalid_block(hash).await,
@@ -366,7 +358,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
 
         // Connect blocks we have stored data for
         for &hash in &self.candidate.headers[begin..end] {
-            match self.cx.chain.connect_block(hash).await {
+            match self.ctx.chain.connect_block(hash).await {
                 Ok(_) => {}
                 Err(ChainError::Consensus { .. }) => return self.invalid_block(hash).await,
                 Err(error) => return Err(error.into()),
@@ -387,8 +379,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         if !headers.is_empty() {
             let hashes: Vec<BlockHash> = headers.iter().map(Header::block_hash).collect();
 
-            match self.cx.chain.store_headers(headers.clone(), None).await {
-                Ok(..) => self.candidate.extend(hashes.into_iter()),
+            match self.ctx.chain.store_headers(headers.clone(), None).await {
+                Ok(..) => self.candidate.extend(hashes),
 
                 Err(ChainError::InvalidHeader { .. } | ChainError::NotConnected) => {
                     return Ok(self.fail(Failure::Permanent));
@@ -404,14 +396,14 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
 
         // Peer is done - check the final chain work
         let last_chain_work = self
-            .cx
+            .ctx
             .chain
             .header(self.candidate.last())
             .await?
             .ok_or(ChainError::UnknownHeader)?
             .chain_work;
 
-        if last_chain_work <= self.cx.settings.minimum_chain_work {
+        if last_chain_work <= self.ctx.settings.minimum_chain_work {
             // The sync peer is behind.
             return Ok(self.fail_temporary());
         }
@@ -422,10 +414,10 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// A block invalid by consensus: the candidate is cut before it, and the sync peer fails
     /// permanently.
     async fn invalid_block(&mut self, hash: BlockHash) -> Result<Outcome<Event>, Error> {
-        self.cx.invalid_blocks.insert(hash);
+        self.ctx.invalid_blocks.insert(hash);
 
         let entry = self
-            .cx
+            .ctx
             .chain
             .header(hash)
             .await?
@@ -481,5 +473,15 @@ impl<N: Net, C: Chain> StateMachine for IbdMachine<N, C> {
             (LocateHeaders | HeadersDownload | BlocksDownload, SyncPeerFailed) => ChoosePeer,
             _ => return None,
         })
+    }
+}
+
+impl<N: Net, C: Chain> ContextHolder<N, C> for IbdMachine<N, C> {
+    fn context_mut(&mut self) -> &mut Context<N, C> {
+        &mut self.ctx
+    }
+
+    fn into_context(self) -> Context<N, C> {
+        self.ctx
     }
 }

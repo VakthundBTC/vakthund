@@ -2,18 +2,18 @@
 
 use std::mem;
 
-use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::encoding::decode_from_slice;
+use bitcoin::{BlockHash, BlockHeight};
 use bitcoin_p2p_messages::message::HeadersMessage;
 use interfaces::chain::{Chain, ChainError};
 use interfaces::net::{Net, PeerId};
 use interfaces::queue::RoutedMessage;
 
-use crate::active_chain::Fork;
-use crate::block_sync::BlockSync;
+use crate::context::{Context, ContextHolder};
 use crate::error::Error;
-use crate::machine::{Input, Mode, Outcome, StateMachine, Until};
+use crate::locator_heights;
+use crate::machine::{Fork, Input, Mode, Outcome, StateMachine, Until};
 
 /// Headers in one `headers` message.
 const MAX_HEADERS: usize = 2000;
@@ -46,7 +46,7 @@ struct Download {
 }
 
 pub struct StandardMachine<N, C> {
-    cx: BlockSync<N, C>,
+    ctx: Context<N, C>,
     state: State,
     /// The peer of the announcement being followed; set by Idle.
     peer: Option<PeerId>,
@@ -60,9 +60,10 @@ pub struct StandardMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> StandardMachine<N, C> {
-    pub fn new(cx: BlockSync<N, C>) -> Self {
+    /// Starts in Idle.
+    pub fn new(ctx: Context<N, C>) -> Self {
         Self {
-            cx,
+            ctx,
             state: State::Idle,
             peer: None,
             announced: None,
@@ -72,21 +73,13 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         }
     }
 
-    pub fn context_mut(&mut self) -> &mut BlockSync<N, C> {
-        &mut self.cx
-    }
-
-    pub fn into_context(self) -> BlockSync<N, C> {
-        self.cx
-    }
-
     async fn idle(&mut self) -> Result<Outcome<Event>, Error> {
         self.peer = None;
         self.announced = None;
         self.target = None;
         self.collected.clear();
         self.download = None;
-        match self.cx.input.take() {
+        match self.ctx.input.take() {
             None => Ok(Outcome::Wait(Until::Input)),
             Some(Input::Announcement(message)) => Ok(Outcome::Event(self.announced(message))),
         }
@@ -118,15 +111,31 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
             });
         };
         self.target = Some(last.block_hash());
-        if self.cx.chain.header(first.prev_blockhash).await?.is_none() {
+        if self.ctx.chain.header(first.prev_blockhash).await?.is_none() {
             return Ok(Outcome::Event(Event::ParentUnknown));
         }
         self.store_candidate(headers).await
     }
 
+    /// LocateHeaders: asks for the headers up to H after a full locator of the active chain
+    /// (`docs/flows/mode-standard.md`, "Block locator").
     async fn locate_headers(&mut self) -> Result<Outcome<Event>, Error> {
         self.collected.clear();
-        let locator = self.cx.full_locator().await?;
+        let tip = self.ctx.chain.tip().await?;
+        let locator_heights = locator_heights(tip.height.to_u32());
+        let mut locator = Vec::with_capacity(locator_heights.len());
+
+        for height in locator_heights {
+            let entry = self
+                .ctx
+                .chain
+                .header_at(BlockHeight::from_u32(height))
+                .await?
+                .ok_or(ChainError::UnknownHeader)?;
+
+            locator.push(entry.header.block_hash());
+        }
+
         self.receive_headers(locator).await
     }
 
@@ -148,11 +157,11 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
                 machine: Self::NAME,
                 data: "candidate",
             })?;
-            let fork = self.cx.fork(target).await?;
+            let fork = self.fork(target).await?;
             if fork
                 .blocks
                 .iter()
-                .any(|hash| self.cx.invalid_blocks.contains(hash))
+                .any(|hash| self.ctx.invalid_blocks.contains(hash))
             {
                 return Ok(Outcome::Event(Event::CandidateDropped));
             }
@@ -164,12 +173,12 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         })?;
 
         let mut batch = Vec::new();
-        while batch.len() < self.cx.settings.blocks_per_request
+        while batch.len() < self.ctx.settings.blocks_per_request
             && let Some(&hash) = download.fork.blocks.get(download.next)
         {
             download.next += 1;
             let entry = self
-                .cx
+                .ctx
                 .chain
                 .header(hash)
                 .await?
@@ -181,18 +190,18 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         let done = download.next == download.fork.blocks.len();
 
         if !batch.is_empty() {
-            let Some(blocks) = self.cx.get_blocks(peer, batch).await else {
+            let Some(blocks) = self.ctx.get_blocks(peer, batch).await else {
                 return Ok(Outcome::Event(Event::CandidateDropped));
             };
             for block in blocks {
                 let hash = block.block_hash();
-                match self.cx.chain.store_block(block).await {
+                match self.ctx.chain.store_block(block).await {
                     Ok(()) => {}
                     Err(ChainError::Mutated { .. }) => {
                         return Ok(Outcome::Event(Event::CandidateDropped));
                     }
                     Err(ChainError::Consensus { .. }) => {
-                        self.cx.invalid_blocks.insert(hash);
+                        self.ctx.invalid_blocks.insert(hash);
                         return Ok(Outcome::Event(Event::CandidateDropped));
                     }
                     Err(error) => return Err(error.into()),
@@ -220,7 +229,7 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
             machine: Self::NAME,
             data: "H",
         })?;
-        let Some(headers) = self.cx.get_headers(peer, locator, target).await else {
+        let Some(headers) = self.ctx.get_headers(peer, locator, target).await else {
             return Ok(Outcome::Event(Event::CandidateDropped));
         };
         let complete = headers
@@ -245,10 +254,10 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
             return Ok(Outcome::Event(Event::CandidateDropped));
         }
 
-        let tip = self.cx.chain.tip().await?;
+        let tip = self.ctx.chain.tip().await?;
 
         if let Err(error) = self
-            .cx
+            .ctx
             .chain
             .store_headers(headers.clone(), Some(tip.chain_work))
             .await
@@ -267,7 +276,40 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
     fn contains_invalid(&self, headers: &[Header]) -> bool {
         headers
             .iter()
-            .any(|header| self.cx.invalid_blocks.contains(&header.block_hash()))
+            .any(|header| self.ctx.invalid_blocks.contains(&header.block_hash()))
+    }
+
+    /// Walks back from the candidate with `chain.header` to the first header of the active chain:
+    /// the LCA. A header above the tip is not on the active chain.
+    async fn fork(&self, candidate: BlockHash) -> Result<Fork, Error> {
+        let mut blocks = Vec::new();
+
+        let mut entry = self
+            .ctx
+            .chain
+            .header(candidate)
+            .await?
+            .ok_or(ChainError::UnknownHeader)?;
+
+        loop {
+            let active = self.ctx.chain.header_at(entry.height).await?;
+            if active.is_some_and(|active| active.header == entry.header) {
+                break;
+            }
+            blocks.push(entry.header.block_hash());
+            entry = self
+                .ctx
+                .chain
+                .header(entry.header.prev_blockhash)
+                .await?
+                .ok_or(ChainError::UnknownHeader)?;
+        }
+
+        blocks.reverse();
+        Ok(Fork {
+            lca: entry.header.block_hash(),
+            blocks,
+        })
     }
 }
 
@@ -307,5 +349,15 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
             (DownloadBlocks, MoreBlocks) => DownloadBlocks,
             _ => return None,
         })
+    }
+}
+
+impl<N: Net, C: Chain> ContextHolder<N, C> for StandardMachine<N, C> {
+    fn context_mut(&mut self) -> &mut Context<N, C> {
+        &mut self.ctx
+    }
+
+    fn into_context(self) -> Context<N, C> {
+        self.ctx
     }
 }
