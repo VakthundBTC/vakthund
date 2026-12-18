@@ -104,22 +104,24 @@ restart: after a restart an invalid chain may be downloaded once more, and is fo
 
 ## Context
 
-An action reads and calls only what its context gives it. Every machine's context has the general part:
+An action reads and calls only what its context gives it. The machines share one context, which passes from machine
+to machine on a mode change:
 
-| Field   | What it is                                                                       |
-|---------|----------------------------------------------------------------------------------|
-| `net`   | the [net](../net/README.md#interface) calls                                      |
-| `chain` | the [chain](../chain/README.md#interface) calls                                  |
-| now     | the time the action runs                                                         |
-| input   | the input the loop gave ([the loop](#the-loop)), taken by the action that waited |
+| Field          | What it is                                                                                                     |
+|----------------|----------------------------------------------------------------------------------------------------------------|
+| `net`          | the [net](../net/README.md#interface) calls                                                                    |
+| `chain`        | the [chain](../chain/README.md#interface) calls                                                                |
+| config         | `sync_peer_attempts`, `blocks_per_request` and `minimum_chain_work` ([configuration](README.md#configuration)) |
+| invalid blocks | the [invalid blocks](#invalid-blocks)                                                                          |
+| input          | the input the loop gave ([the loop](#the-loop)), taken by the action that waited                               |
 
-The rest of a context is the machine's own:
+What each machine uses of it:
 
-| Machine          | Its own context                                                                                                                      |
-|------------------|--------------------------------------------------------------------------------------------------------------------------------------|
-| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`, the [invalid blocks](#invalid-blocks): reads them and adds to them |
-| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the invalid blocks: reads them and adds to them                                          |
-| Reorg machine    | the invalid blocks: adds to them                                                                                                     |
+| Machine          | Uses                                                                                             |
+|------------------|--------------------------------------------------------------------------------------------------|
+| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`; adds to the invalid blocks     |
+| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the input; reads the invalid blocks and adds to them |
+| Reorg machine    | adds to the invalid blocks                                                                       |
 
 The IBD machine calls `net.get_peers`, `net.get_headers` and `net.get_blocks`; the standard machine `net.get_headers`
 and `net.get_blocks`; the reorg machine only `chain`.
@@ -200,10 +202,10 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 
 ### BlocksDownload
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
-| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. A mutated block: a permanent failure, `SyncPeerFailed`. A block invalid by consensus (`store_block` or `connect_block`): it is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                              |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
+| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. A mutated block: a permanent failure, `SyncPeerFailed`. A block invalid by consensus (`store_block` or `connect_block`): it is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                                                                |
 
 ---
 
