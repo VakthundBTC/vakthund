@@ -104,22 +104,24 @@ restart: after a restart an invalid chain may be downloaded once more, and is fo
 
 ## Context
 
-An action reads and calls only what its context gives it. Every machine's context has the general part:
+An action reads and calls only what its context gives it. The machines share one context, which passes from machine
+to machine on a mode change:
 
-| Field   | What it is                                                                       |
-|---------|----------------------------------------------------------------------------------|
-| `net`   | the [net](../net/README.md#interface) calls                                      |
-| `chain` | the [chain](../chain/README.md#interface) calls                                  |
-| now     | the time the action runs                                                         |
-| input   | the input the loop gave ([the loop](#the-loop)), taken by the action that waited |
+| Field          | What it is                                                                                                     |
+|----------------|----------------------------------------------------------------------------------------------------------------|
+| `net`          | the [net](../net/README.md#interface) calls                                                                    |
+| `chain`        | the [chain](../chain/README.md#interface) calls                                                                |
+| config         | `sync_peer_attempts`, `blocks_per_request` and `minimum_chain_work` ([configuration](README.md#configuration)) |
+| invalid blocks | the [invalid blocks](#invalid-blocks)                                                                          |
+| input          | the input the loop gave ([the loop](#the-loop)), taken by the action that waited                               |
 
-The rest of a context is the machine's own:
+What each machine uses of it:
 
-| Machine          | Its own context                                                                                                                      |
-|------------------|--------------------------------------------------------------------------------------------------------------------------------------|
-| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`, the [invalid blocks](#invalid-blocks): reads them and adds to them |
-| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the invalid blocks: reads them and adds to them                                          |
-| Reorg machine    | the invalid blocks: adds to them                                                                                                     |
+| Machine          | Uses                                                                                             |
+|------------------|--------------------------------------------------------------------------------------------------|
+| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`; adds to the invalid blocks     |
+| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the input; reads the invalid blocks and adds to them |
+| Reorg machine    | adds to the invalid blocks                                                                       |
 
 The IBD machine calls `net.get_peers`, `net.get_headers` and `net.get_blocks`; the standard machine `net.get_headers`
 and `net.get_blocks`; the reorg machine only `chain`.
@@ -200,10 +202,10 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 
 ### BlocksDownload
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
-| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. A mutated block: a permanent failure, `SyncPeerFailed`. A block invalid by consensus (`store_block` or `connect_block`): it is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                              |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
+| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. A mutated block: a permanent failure, `SyncPeerFailed`. A block invalid by consensus (`store_block` or `connect_block`): it is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                                                                |
 
 ---
 
@@ -211,16 +213,15 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 
 The standard machine follows header announcements: it takes one, finds where the announced chain leaves ours,
 downloads its headers and blocks from the peer that announced it, and changes to reorg mode when the chain has more work
-than ours ([processing headers](../../flows/mode-standard.md#processing-headers)). It starts in Idle. Every state but
-Idle can also emit `CandidateDropped`, back to Idle; those edges are left out of the diagram.
+than ours ([processing headers](../../flows/mode-standard.md#processing-headers)). It starts in Idle. Every state can
+also emit `CandidateDropped`, back to Idle; those edges are left out of the diagram.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
     Idle --> Idle: AnnouncementDropped
-    Idle --> CheckingHeader: HeadersAnnounced
-    CheckingHeader --> LocateHeaders: ParentUnknown
-    CheckingHeader --> DownloadBlocks: CandidateFound
+    Idle --> LocateHeaders: AnnouncementParentUnknown
+    Idle --> DownloadBlocks: CandidateFound
     LocateHeaders --> DownloadHeaders: MoreHeaders
     DownloadHeaders --> DownloadHeaders: MoreHeaders
     LocateHeaders --> DownloadBlocks: CandidateFound
@@ -229,16 +230,15 @@ stateDiagram-v2
     DownloadBlocks --> [*]: ModeChange
 ```
 
-| Event                 | Emitted by                                     | When                                                                                                         |
-|-----------------------|------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
-| `AnnouncementDropped` | Idle                                           | an announcement that is empty or contains an invalid block                                                   |
-| `HeadersAnnounced`    | Idle                                           | an announcement that is not empty and contains no invalid block; its peer becomes the machine's peer         |
-| `ParentUnknown`       | CheckingHeader                                 | the parent of the first announced header is not stored                                                       |
-| `MoreHeaders`         | LocateHeaders, DownloadHeaders                 | an answer of 2000 headers without H                                                                          |
-| `CandidateFound`      | CheckingHeader, LocateHeaders, DownloadHeaders | the headers up to H are valid, have more chain work than the tip, and are stored                             |
-| `MoreBlocks`          | DownloadBlocks                                 | a batch of blocks is stored, and blocks remain                                                               |
-| `ModeChange`          | DownloadBlocks                                 | every block of the candidate is stored: to reorg mode, with the LCA and the blocks to connect                |
-| `CandidateDropped`    | every state but Idle                           | invalid headers or blocks, no more chain work than the tip, H gone from the peer's chain, or the peer failed |
+| Event                       | Emitted by                           | When                                                                                                                                     |
+|-----------------------------|--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `AnnouncementDropped`       | Idle                                 | an announcement that is empty or contains an invalid block                                                                               |
+| `AnnouncementParentUnknown` | Idle                                 | the parent of the first announced header is not stored                                                                                   |
+| `MoreHeaders`               | LocateHeaders, DownloadHeaders       | an answer of 2000 headers without H                                                                                                      |
+| `CandidateFound`            | Idle, LocateHeaders, DownloadHeaders | the headers up to H are valid, have more chain work than the tip, and are stored, and no block of the candidate after its LCA is invalid |
+| `MoreBlocks`                | DownloadBlocks                       | a batch of blocks is stored, and blocks remain                                                                                           |
+| `ModeChange`                | DownloadBlocks                       | every block of the candidate is stored: to reorg mode, with the LCA and the blocks to connect                                            |
+| `CandidateDropped`          | every state                          | invalid headers or blocks, no more chain work than the tip, H gone from the peer's chain, or the peer failed                             |
 
 The candidate is the stored header chain the machine downloads, given by its last header. Its LCA is found by walking
 back from that header with `chain.header` until a header of the active chain (`chain.header_at` of its height returns
@@ -247,17 +247,10 @@ machine works on a candidate.
 
 ### Idle
 
-| Holds       | —                                                                                                                                                                                                                 |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Drops the data of the previous candidate. With no input, returns `Wait` for an input: the loop waits for the next header announcement from the queue, puts it in the context and runs Idle again, which takes it. |
-| Emits       | For the announcement: `HeadersAnnounced` if it is not empty and contains no invalid block. `AnnouncementDropped` otherwise: Idle is entered again and waits for the next one.                                     |
-
-### CheckingHeader
-
-| Holds       | the announced headers; H is the last one                                                                                                                                                                                                                                                                                                                |
-|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Looks up the parent of the first header with `chain.header`. If it is stored: `chain.store_headers` with the tip's chain work as `min_chain_work`.                                                                                                                                                                                                      |
-| Emits       | `ParentUnknown` with H when the parent is not stored. `CandidateFound` with H as the candidate when the headers are stored. `CandidateDropped` when they are rejected or `not_enough_work`: nothing is stored. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)). |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Drops the data of the previous candidate. With no input, returns `Wait` for an input: the loop waits for the next header announcement from the queue, puts it in the context and runs Idle again, which takes it. For an announcement that is not empty and contains no invalid block, its peer becomes the machine's peer and its last header is H; the parent of the first header is looked up with `chain.header`. If it is stored, the announced headers are complete, handled as below. |
+| Emits       | `AnnouncementDropped` for an announcement that is empty or contains an invalid block: Idle is entered again and waits for the next one. `AnnouncementParentUnknown` with H when the parent is not stored. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)).                                                                                                                                           |
 
 ### LocateHeaders
 
@@ -273,19 +266,21 @@ machine works on a candidate.
 | On entering | Calls `net.get_headers` with the last header collected as the locator and the stop hash H. |
 | Emits       | as LocateHeaders                                                                           |
 
-When the headers are complete (the last answer ends with H):
+When the headers are complete (the announced headers in Idle, or the last answer ends with H):
 
 1. If one of them is an [invalid block](#invalid-blocks), the candidate is dropped: `CandidateDropped`.
 2. Otherwise the headers are passed to `chain.store_headers` with the tip's chain work as `min_chain_work`, so they are
    stored only if H has more chain work than the tip.
-3. If they are stored, H becomes the candidate: `CandidateFound`. If `chain` refuses them (`rejected`, `not_connected`
-   or `not_enough_work`), nothing is stored: `CandidateDropped`.
+3. If `chain` refuses them (`rejected`, `not_connected` or `not_enough_work`), nothing is stored: `CandidateDropped`.
+   If they are stored, H becomes the candidate, and its LCA and its blocks after the LCA are found.
+4. If one of those blocks is an [invalid block](#invalid-blocks), the candidate is dropped: `CandidateDropped`.
+   Otherwise `CandidateFound`.
 
 ### DownloadBlocks
 
-| Holds       | the candidate's LCA and its blocks after the LCA                                                                                                                                                                                                                                                           |
+| Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                                                      |
 |-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | On the first entry, finds the candidate's LCA and blocks. Then it takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                                                   |
+| On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                                                           |
 | Emits       | `MoreBlocks` when blocks remain. `ModeChange` to reorg mode, with the LCA and the candidate's blocks after it, when every block is stored. `CandidateDropped` for a mutated block; for a block invalid by consensus, which is added to the [invalid blocks](#invalid-blocks); and when the request failed. |
 
 ---

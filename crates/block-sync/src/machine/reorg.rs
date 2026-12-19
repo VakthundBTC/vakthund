@@ -28,13 +28,15 @@ pub enum Event {
 
 pub struct ReorgMachine<N, C> {
     ctx: Context<N, C>,
-    state: State,
     lca: BlockHash,
     /// The candidate's blocks after the LCA, in height order.
     new_blocks: Vec<BlockHash>,
     /// The active chain's blocks after the LCA, in height order; recorded in Start. k is their
     /// number.
     old_blocks: Vec<BlockHash>,
+
+    /// State machine state
+    state: State,
 }
 
 impl<N: Net, C: Chain> ReorgMachine<N, C> {
@@ -50,32 +52,40 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
     }
 
     async fn start(&mut self) -> Result<Outcome<Event>, Error> {
-        let chain = &self.ctx.chain;
-        let lca = chain
+        let lca = self
+            .ctx
+            .chain
             .header(self.lca)
             .await?
             .ok_or(ChainError::UnknownHeader)?;
-        let tip = chain.tip().await?;
+
+        let tip = self.ctx.chain.tip().await?;
         self.old_blocks.clear();
+
         for height in lca.height.to_u32() + 1..=tip.height.to_u32() {
-            let entry = chain
+            let entry = self
+                .ctx
+                .chain
                 .header_at(BlockHeight::from_u32(height))
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
+
             self.old_blocks.push(entry.header.block_hash());
         }
-        let event = if self.old_blocks.is_empty() {
-            Event::Append
+
+        if self.old_blocks.is_empty() {
+            Ok(Outcome::Event(Event::Append))
         } else {
-            Event::Fork
-        };
-        Ok(Outcome::Event(event))
+            Ok(Outcome::Event(Event::Fork))
+        }
     }
 
     async fn revert_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        for _ in 0..self.old_blocks.len() {
-            self.ctx.chain.disconnect_tip().await?;
+        let mut tip = self.ctx.chain.tip().await?;
+        while tip.hash != self.lca {
+            tip = self.ctx.chain.disconnect_tip().await?;
         }
+
         Ok(Outcome::Event(Event::OldBlocksReverted))
     }
 
@@ -97,9 +107,11 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
 
     async fn revert_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
         let mut tip = self.ctx.chain.tip().await?;
+
         while tip.hash != self.lca {
             tip = self.ctx.chain.disconnect_tip().await?;
         }
+
         if self.old_blocks.is_empty() {
             Ok(Outcome::ModeChange(Mode::Standard))
         } else {
@@ -112,6 +124,7 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
         for &hash in &self.old_blocks {
             self.ctx.chain.connect_block(hash).await?;
         }
+
         Ok(Outcome::ModeChange(Mode::Standard))
     }
 }
