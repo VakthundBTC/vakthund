@@ -12,10 +12,8 @@ use interfaces::net::{Net, PeerId, PeerState};
 
 use crate::context::{Context, ContextHolder};
 use crate::machine::{Mode, Outcome, StateMachine, Until};
-use crate::{Error, locator_heights};
+use crate::{Error, MAX_HEADERS, locator_heights};
 
-/// Headers in one `headers` message.
-const MAX_HEADERS: usize = 2000;
 /// How long ChoosePeer waits before it looks for a peer again.
 const PEER_WAIT: Duration = Duration::from_secs(1);
 /// The stop hash of a `getheaders` that asks for as many headers as allowed.
@@ -138,10 +136,12 @@ impl Candidate {
 
 pub struct IbdMachine<N, C> {
     ctx: Context<N, C>,
-    state: State,
     candidate: Candidate,
     failures: HashMap<PeerId, Failure>,
     sync_peer: Option<PeerId>,
+
+    /// State machine state
+    state: State,
 }
 
 impl<N: Net, C: Chain> IbdMachine<N, C> {
@@ -289,23 +289,21 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// Downloads and connects the candidate's blocks, one batch per call.
     ///
     /// A tip that is neither the base nor one of the candidate's headers is on a fork the candidate
-    /// leaves: it is disconnected down to the base first. Then up to `blocks_per_request` missing
+    /// leaves: it is disconnected until it is one of them. Then up to `blocks_per_request` missing
     /// blocks after the tip are requested and stored, and the stored blocks after the tip, up to
     /// the next missing one, are connected in order. `ModeChange` to standard mode once the
     /// candidate's last block is connected.
     ///
     /// Assumes the base is on the active chain and that every candidate header is stored.
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
-        // where the tip is compared to our candidate headers
-        let tip = self.ctx.chain.tip().await?;
+        let mut tip = self.ctx.chain.tip().await?;
 
-        // check two cases: tip is among candidate headers or candidate base points to earlier fork
-        let begin = if let Some(offset) = self.candidate.position(tip.hash, tip.height) {
-            offset
-        } else {
-            // Candidate creates a fork. Disconnect tip until it meets candidate base
-            while self.ctx.chain.disconnect_tip().await?.hash != self.candidate.base {}
-            0
+        // check two cases: tip is already among candidate headers or candidate points to earlier fork
+        let begin = loop {
+            if let Some(offset) = self.candidate.position(tip.hash, tip.height) {
+                break offset;
+            }
+            tip = self.ctx.chain.disconnect_tip().await?;
         };
 
         // Form batch: go through the candidate headers and check which we should download.
@@ -332,14 +330,12 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 if batch.len() >= batch_size {
                     break; // Can not download more, stop iterating
                 }
-                // otherwise - add to the batch
                 batch.push(hash);
             }
 
             end += 1;
         }
 
-        // Download blocks
         if !batch.is_empty() {
             let Some(blocks) = self.ctx.get_blocks(self.peer()?, batch).await else {
                 return Ok(self.fail_temporary());

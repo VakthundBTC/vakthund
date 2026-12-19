@@ -12,6 +12,9 @@ pub use config::BlockSyncConfig;
 pub use error::Error;
 pub use queue::{QueueReceiver, QueueSender, queue};
 
+/// Headers in one `headers` message.
+pub(crate) const MAX_HEADERS: usize = 2000;
+
 /// As Core's `GetLocator`: the tip, the 10 heights before it, then steps that double, ending
 /// with genesis. For 1000: 1000, 999, ..., 990, 988, 984, 976, 960, 928, 864, 736, 480, 0.
 pub(crate) fn locator_heights(tip: u32) -> Vec<u32> {
