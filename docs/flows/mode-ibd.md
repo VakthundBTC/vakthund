@@ -8,9 +8,9 @@ states and their failure handling are specified in the
 
 ## Choosing the sync peer
 
-`block-sync` calls `net.get_peers(connected)` and takes the peers whose features include `NODE_NETWORK` and
-`NODE_WITNESS` and that have not failed permanently. It prefers a peer that has not failed; otherwise it takes the one
-whose temporary failure is the oldest. If there is none, it waits a second and looks again.
+`block-sync` calls `net.get_peers(connected, NODE_NETWORK and NODE_WITNESS)`: the connected peers whose features
+include both services. It takes those that have not failed permanently. It prefers a peer that has not failed.
+Otherwise it takes the one whose temporary failure is the oldest. If there is none, it waits a second and looks again.
 
 A peer fails permanently when it sends invalid headers, a block rejected by `store_block`, or a block rejected by
 `connect_block`, and is never chosen again during this IBD. Every other failure is temporary: a request failed `sync_peer_attempts` times, or the peer
@@ -20,9 +20,10 @@ from what is stored.
 
 ## Downloading headers
 
-1. `block-sync` calls `net.get_headers` for the sync peer with the last header downloaded so far, if any, followed by a
-   full locator of the active chain ([block locator](mode-standard.md#block-locator)). The parent of the first header in
-   the answer is where the peer's chain leaves ours.
+1. `block-sync` calls `net.get_headers` for the sync peer with a full locator of the headers downloaded so far,
+   continued on the active chain below them ([block locator](mode-standard.md#block-locator)). The parent of the first
+   header in the answer is where the peer's chain meets them: the headers downloaded after it are dropped, and the
+   answer continues from it.
 2. It validates and stores each answer with `chain.store_headers`, without `min_chain_work`, then calls
    `net.get_headers` again with the last header received.
 3. It continues until an answer has fewer than 2000 headers: the peer has no more.
@@ -36,8 +37,8 @@ sequenceDiagram
     participant N as net
     participant P as sync peer
     participant C as chain
-    BS ->> N: net.get_peers(connected)
-    N -->> BS: connected peers
+    BS ->> N: net.get_peers(connected, NODE_NETWORK and NODE_WITNESS)
+    N -->> BS: connected peers with both services
     Note over BS: choose the sync peer
     loop until an answer has fewer than 2000 headers
         BS ->> N: net.get_headers(sync peer, locator)

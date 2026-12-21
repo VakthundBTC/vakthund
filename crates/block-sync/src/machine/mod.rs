@@ -3,23 +3,36 @@
 use std::future::Future;
 use std::time::Duration;
 
+use bitcoin::BlockHash;
 use interfaces::chain::Chain;
 use interfaces::net::Net;
 use interfaces::queue::RoutedMessage;
 
-use crate::active_chain::Fork;
-use crate::block_sync::BlockSync;
+use crate::context::{Context, ContextHolder};
 use crate::error::Error;
-use crate::ibd::IbdMachine;
-use crate::reorg::ReorgMachine;
-use crate::standard::StandardMachine;
+use crate::machine::ibd::IbdMachine;
+use crate::machine::reorg::ReorgMachine;
+use crate::machine::standard::StandardMachine;
 
+mod ibd;
+mod reorg;
+mod standard;
+
+/// Where a candidate leaves the active chain.
+pub struct Fork {
+    pub lca: BlockHash,
+    /// The candidate's blocks after the LCA, in height order.
+    pub blocks: Vec<BlockHash>,
+}
+
+/// The mode to run ("Modes"), with what its machine starts from.
 pub enum Mode {
     Ibd,
     Standard,
     Reorg(Fork),
 }
 
+/// What an action returns.
 pub enum Outcome<E> {
     Event(E),
     /// No event until what it waits for; the loop then runs the action again.
@@ -28,6 +41,7 @@ pub enum Outcome<E> {
     ModeChange(Mode),
 }
 
+/// What an action that returned `Wait` waits for.
 pub enum Until {
     /// The loop puts it in the context.
     Input,
@@ -63,7 +77,9 @@ pub trait StateMachine {
                     state: from.into(),
                     event: event.into(),
                 })?;
+
                 self.set_state(to);
+
                 Ok(Outcome::Event(Transition {
                     machine: Self::NAME,
                     from: from.into(),
@@ -96,14 +112,15 @@ pub enum Machine<N, C> {
 
 impl<N: Net, C: Chain> Machine<N, C> {
     /// The machine of the mode, in its first state.
-    pub async fn new(mode: Mode, cx: BlockSync<N, C>) -> Result<Self, Error> {
+    pub async fn new(mode: Mode, ctx: Context<N, C>) -> Result<Self, Error> {
         Ok(match mode {
-            Mode::Ibd => Self::Ibd(IbdMachine::new(cx).await?),
-            Mode::Standard => Self::Standard(StandardMachine::new(cx)),
-            Mode::Reorg(fork) => Self::Reorg(ReorgMachine::new(cx, fork)),
+            Mode::Ibd => Self::Ibd(IbdMachine::new(ctx).await?),
+            Mode::Standard => Self::Standard(StandardMachine::new(ctx)),
+            Mode::Reorg(fork) => Self::Reorg(ReorgMachine::new(ctx, fork)),
         })
     }
 
+    /// The action of the current state, and the transition on its event.
     pub async fn step(&mut self) -> Result<Outcome<Transition>, Error> {
         match self {
             Self::Ibd(machine) => machine.step().await,
@@ -123,7 +140,7 @@ impl<N: Net, C: Chain> Machine<N, C> {
     }
 
     /// Ends the machine; its context goes to the next one.
-    pub fn into_context(self) -> BlockSync<N, C> {
+    pub fn into_context(self) -> Context<N, C> {
         match self {
             Self::Ibd(machine) => machine.into_context(),
             Self::Standard(machine) => machine.into_context(),

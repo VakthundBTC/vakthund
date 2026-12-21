@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bitcoin::block::Header;
 use bitcoin::{BlockHash, Network};
-use bitcoin_p2p_messages::Magic;
+use bitcoin_p2p_messages::{Magic, ServiceFlags};
 use interfaces::net::{Blocks, Net, NetError, Peer, PeerId, PeerState};
 use interfaces::queue::MessageQueue;
 use store::{Store, StoreError, Table};
@@ -241,14 +241,24 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
 }
 
 impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
-    async fn get_peers(&self, state: Option<PeerState>) -> Result<Vec<Peer>, NetError> {
+    async fn get_peers(
+        &self,
+        state: Option<PeerState>,
+        required_features: Option<ServiceFlags>,
+    ) -> Result<Vec<Peer>, NetError> {
         let peers = self.peers.lock().await;
-        let peers = peers
+
+        let mut peers: Vec<Peer> = peers
             .entries
             .iter()
             .filter(|(_, entry)| state.is_none_or(|state| entry.state == state))
             .map(|(id, entry)| peer(*id, entry))
             .collect();
+
+        if let Some(required_features) = required_features {
+            peers.retain(|peer| peer.has_features(required_features));
+        }
+
         Ok(peers)
     }
 
