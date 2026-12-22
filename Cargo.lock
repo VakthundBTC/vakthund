@@ -229,6 +229,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitcoinkernel"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "998431c4dbcccf0a6736e7a7729c4bf6ada90ef93bdc41ee46ba7c9e72da7972"
+dependencies = [
+ "libbitcoinkernel-sys",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,7 +314,13 @@ dependencies = [
 name = "chain"
 version = "0.1.0"
 dependencies = [
+ "bitcoin",
+ "bitcoinkernel",
+ "interfaces",
  "serde",
+ "store",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -485,6 +500,15 @@ checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
+]
+
+[[package]]
+name = "libbitcoinkernel-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "345d18a1ce19a1becfcaaa066e3a60e9c7813ef5c23ea8c20704ca4ba1a46339"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

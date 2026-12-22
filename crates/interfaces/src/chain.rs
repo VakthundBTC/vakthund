@@ -1,4 +1,5 @@
-//! Interface of `chain` (`docs/modules/chain/README.md`). Calls that write run one at a time.
+//! Interface of `chain` (`docs/modules/chain/README.md`). `connect_block` and `disconnect_tip` run
+//! one at a time; other calls may run concurrently.
 
 use std::fmt;
 use std::future::Future;
@@ -60,9 +61,9 @@ pub enum ChainError {
     NoBlock,
     #[error("block's parent is not the tip block")]
     NotSequential,
-    /// The block's transactions do not match its header.
-    #[error("block is mutated: {reason}")]
-    Mutated { reason: RejectReason },
+    /// The block failed the checks in `store_block`.
+    #[error("block is invalid: {reason}")]
+    InvalidBlock { reason: RejectReason },
     #[error("block is invalid by consensus: {reason}")]
     Consensus { reason: RejectReason },
     #[error("genesis block cannot be disconnected")]
@@ -72,13 +73,61 @@ pub enum ChainError {
     Storage(String),
     #[error("not enough work: {0}")]
     NotEnoughWork(Work),
+    /// The system clock cannot give the current time.
+    #[error("clock failure: {0}")]
+    Clock(String),
+    /// `bitcoinkernel` failed unexpectedly during script verification.
+    #[error("kernel failure: {0}")]
+    Kernel(String),
+    /// `chain` no longer answers: a handler failed or the workers stopped.
+    #[error("chain stopped")]
+    Stopped,
 }
 
-/// Every call can also return `Storage`. Every other error is a rejection that writes nothing.
+impl ChainError {
+    pub fn invalid_header(index: usize, reason: impl Into<String>) -> Self {
+        Self::InvalidHeader {
+            index,
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    pub fn invalid_block(reason: impl Into<String>) -> Self {
+        Self::InvalidBlock {
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    pub fn consensus(reason: impl Into<String>) -> Self {
+        Self::Consensus {
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    /// Whether this error is a node failure (the node must stop) rather than a validation or
+    /// precondition rejection.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::Storage(_) | Self::Clock(_) | Self::Kernel(_) | Self::Stopped => true,
+            Self::UnknownHeader
+            | Self::NotConnected
+            | Self::InvalidHeader { .. }
+            | Self::NoBlock
+            | Self::NotSequential
+            | Self::InvalidBlock { .. }
+            | Self::Consensus { .. }
+            | Self::TipIsGenesis
+            | Self::NotEnoughWork(_) => false,
+        }
+    }
+}
+
+/// Every call can also return `Storage` or `Stopped`, `store_headers` also `Clock`, and
+/// `connect_block` also `Kernel`: node failures. Every other error is a rejection that writes
+/// nothing.
 pub trait Chain: Send + Sync {
-    /// Headers in chain order, each extending the previous.
-    /// Performs validation.
-    /// Also ejects if the last header's chain work is less or equal than `min_chain_work`.
+    /// Headers in chain order, each extending the previous. Rejects if the last header's chain
+    /// work is not greater than `min_chain_work`.
     ///
     /// Errors: `NotConnected`, `InvalidHeader`, `NotEnoughWork`.
     fn store_headers(
@@ -98,15 +147,15 @@ pub trait Chain: Send + Sync {
         height: BlockHeight,
     ) -> impl Future<Output = Result<Option<HeaderEntry>, ChainError>> + Send;
 
-    /// Runs the mutation and basic checks. Storing an already stored block succeeds.
+    /// Runs the block structure, Merkle root and witness commitment checks. Storing an already
+    /// stored block succeeds.
     ///
-    /// Errors: `UnknownHeader`, `Mutated`, `Consensus`.
+    /// Errors: `UnknownHeader`, `InvalidBlock`.
     fn store_block(&self, block: Block) -> impl Future<Output = Result<(), ChainError>> + Send;
 
     /// Runs the checks with context and moves the tip to the block. Returns the new tip.
     ///
-    /// Errors: `UnknownHeader`, `NoBlock`, `NotSequential`, `Consensus`. `Consensus` here is
-    /// always a consensus failure: the block passed the mutation checks when it was stored.
+    /// Errors: `UnknownHeader`, `NoBlock`, `NotSequential`, `Consensus`.
     fn connect_block(
         &self,
         hash: BlockHash,
