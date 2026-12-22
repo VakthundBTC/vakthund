@@ -76,13 +76,17 @@ pub enum ChainError {
     /// The system clock cannot give the current time.
     #[error("clock failure: {0}")]
     Clock(String),
+    /// `bitcoinkernel` failed unexpectedly during script verification.
+    #[error("kernel failure: {0}")]
+    Kernel(String),
     /// `chain` no longer answers: a handler failed or the workers stopped.
     #[error("chain stopped")]
     Stopped,
 }
 
-/// Every call can also return `Storage` or `Stopped`, and `store_headers` also `Clock`: node
-/// failures. Every other error is a rejection that writes nothing.
+/// Every call can also return `Storage` or `Stopped`, `store_headers` also `Clock`, and
+/// `connect_block` also `Kernel`: node failures. Every other error is a rejection that writes
+/// nothing.
 pub trait Chain: Send + Sync {
     /// Headers in chain order, each extending the previous.
     /// Performs validation.

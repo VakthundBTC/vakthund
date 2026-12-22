@@ -2,6 +2,7 @@
 
 use bitcoin::network::Params;
 use bitcoin::{Amount, BlockHash, BlockHeight, Network, TestnetVersion};
+use bitcoinkernel::ScriptVerificationFlags;
 
 /// Bitcoin Core's `MedianTimeSpan`.
 pub const MEDIAN_TIME_SPAN: usize = 11;
@@ -13,6 +14,8 @@ pub const MAX_TIMEWARP: i64 = 600;
 pub const COINBASE_MATURITY: u32 = 100;
 /// Bitcoin Core's `BIP34_IMPLIES_BIP30_LIMIT`: BIP30 is enforced unconditionally from this height.
 pub const BIP30_REACTIVATION_HEIGHT: BlockHeight = BlockHeight::from_u32(1_983_702);
+/// Bitcoin Core's `MAX_SCRIPT_SIZE`: outputs with longer scripts are provably unspendable.
+pub const MAX_SCRIPT_SIZE: usize = 10_000;
 
 pub struct Consensus {
     pub network: Network,
@@ -89,12 +92,36 @@ impl Consensus {
                 && hash == BlockHash::from_byte_array(MAIN_BIP30_EXCEPTION_91880))
     }
 
-    /// Mainnet block 170,060: mined before BIP16 activated, it spends a P2SH-shaped output whose
-    /// preimage is not a valid redeemScript, so Core verifies it with `SCRIPT_VERIFY_NONE` instead
-    /// of tracking P2SH activation (`docs/modules/chain/README.md`, "Consensus parameters").
-    pub fn is_no_script_flags_exception(&self, hash: BlockHash) -> bool {
-        self.network == Network::Bitcoin
+    /// Script verification flags for a block, as Bitcoin Core's `GetBlockScriptFlags`
+    /// (`docs/modules/chain/README.md`, "Consensus parameters").
+    pub fn script_flags(&self, height: BlockHeight, hash: BlockHash) -> ScriptVerificationFlags {
+        let mut flags = if self.network == Network::Bitcoin
             && hash == BlockHash::from_byte_array(MAIN_NO_SCRIPT_FLAGS_EXCEPTION)
+        {
+            bitcoinkernel::VERIFY_NONE
+        } else if self.network == Network::Bitcoin
+            && hash == BlockHash::from_byte_array(MAIN_TAPROOT_EXCEPTION)
+        {
+            bitcoinkernel::VERIFY_P2SH | bitcoinkernel::VERIFY_WITNESS
+        } else {
+            bitcoinkernel::VERIFY_P2SH
+                | bitcoinkernel::VERIFY_WITNESS
+                | bitcoinkernel::VERIFY_TAPROOT
+        };
+
+        if height >= self.params.bip66_height {
+            flags |= bitcoinkernel::VERIFY_DERSIG;
+        }
+        if height >= self.params.bip65_height {
+            flags |= bitcoinkernel::VERIFY_CHECKLOCKTIMEVERIFY;
+        }
+        if height >= self.csv_height {
+            flags |= bitcoinkernel::VERIFY_CHECKSEQUENCEVERIFY;
+        }
+        if height >= self.segwit_height {
+            flags |= bitcoinkernel::VERIFY_NULLDUMMY;
+        }
+        flags
     }
 }
 
@@ -125,5 +152,11 @@ const MAIN_BIP30_EXCEPTION_91842: [u8; 32] =
     hash_from_display_hex(b"00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec");
 const MAIN_BIP30_EXCEPTION_91880: [u8; 32] =
     hash_from_display_hex(b"00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721");
+/// Mainnet block 170,060: mined before BIP16 activated, it spends a P2SH-shaped output whose
+/// preimage is not a valid redeemScript, so Core overrides its base flags to `VERIFY_NONE`.
 const MAIN_NO_SCRIPT_FLAGS_EXCEPTION: [u8; 32] =
     hash_from_display_hex(b"00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22");
+/// Mainnet block 681,406: mined before Taproot activated, it spends a witness v1 output under
+/// pre-Taproot rules, so Core overrides its base flags to `VERIFY_P2SH | VERIFY_WITNESS`.
+const MAIN_TAPROOT_EXCEPTION: [u8; 32] =
+    hash_from_display_hex(b"0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad");

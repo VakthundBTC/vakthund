@@ -72,7 +72,8 @@ Script verification flags of a block, as Bitcoin Core's `GetBlockScriptFlags`:
 | `CHECKSEQUENCEVERIFY`        | from the CSV height    |
 | `NULLDUMMY`                  | from the SegWit height |
 
-Two main blocks are exceptions and are verified with the listed flags only:
+Two main blocks are exceptions whose base flags (`P2SH`, `WITNESS`, `TAPROOT`) are replaced by the listed flags before
+applying the height-activated flags above:
 
 | Block hash                                                         | Flags             |
 |--------------------------------------------------------------------|-------------------|

@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use bitcoin::constants::MAX_BLOCK_SIGOPS_COST;
+use bitcoin::encoding::encode_to_vec;
 use bitcoin::locktime::{absolute, relative};
 use bitcoin::script::ScriptBufExt as _;
 use bitcoin::transaction::{TransactionExt as _, Version};
@@ -8,15 +11,13 @@ use bitcoin::{
     Amount, Block, BlockHash, BlockHeight, BlockMtp, OutPoint, ScriptSigBuf, Transaction, TxOut,
     Txid,
 };
+use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
 use interfaces::chain::{ChainError, Coin, HeaderEntry, RejectReason, Tip};
 
-use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY};
+use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::requests::ConnectBlockRequest;
 use crate::state::State;
 use crate::tables::{Blocks, Coins};
-
-/// Bitcoin Core's `MAX_SCRIPT_SIZE`: outputs with longer scripts are provably unspendable.
-const MAX_SCRIPT_SIZE: usize = 10_000;
 
 struct Candidate {
     hash: BlockHash,
@@ -26,17 +27,17 @@ struct Candidate {
     enforce_bip30: bool,
 }
 
-#[expect(dead_code, reason = "consumed by Phase 2 (script verification)")]
 struct TxToVerify {
     tx_index: usize,
     spent_outputs: Vec<TxOut>,
 }
 
-#[expect(dead_code, reason = "consumed by Phase 2 and Phase 3")]
 struct PreparedBlock {
     /// Diff over `coins` before Phase 3 commits: absent = untouched (fall back to store),
     /// `Some(coin)` = created in this block, `None` = spent tombstone (blocks store fallback).
+    #[expect(dead_code, reason = "consumed by Phase 3 (atomic commit)")]
     overlay: HashMap<OutPoint, Option<Coin>>,
+    #[expect(dead_code, reason = "consumed by Phase 3 (atomic commit)")]
     undo: Vec<Coin>,
     to_verify: Vec<TxToVerify>,
 }
@@ -47,8 +48,12 @@ pub fn connect_block(
     ConnectBlockRequest { hash }: ConnectBlockRequest,
 ) -> Result<Tip, ChainError> {
     let candidate = load_candidate(state, hash)?;
-    let _prepared = prepare_block(state, &candidate)?;
-    todo!("Phase 2 (script verification) and Phase 3 (atomic commit)")
+    let flags = state
+        .consensus
+        .script_flags(candidate.entry.height, candidate.hash);
+    let prepared = prepare_block(state, &candidate, flags)?;
+    verify_block_scripts(candidate.block.as_parts().1, &prepared.to_verify, flags)?;
+    todo!("Phase 3 (atomic commit)")
 }
 
 /// Phase 0: preconditions and loading the candidate block from storage.
@@ -112,7 +117,11 @@ fn load_candidate(state: &State, hash: BlockHash) -> Result<Candidate, ChainErro
 }
 
 /// Phase 1: contextual block checks, BIP30, sequential UTXO walk, BIP68, sigops and subsidy.
-fn prepare_block(state: &State, candidate: &Candidate) -> Result<PreparedBlock, ChainError> {
+fn prepare_block(
+    state: &State,
+    candidate: &Candidate,
+    flags: ScriptVerificationFlags,
+) -> Result<PreparedBlock, ChainError> {
     let height = candidate.entry.height;
     let (header, transactions) = candidate.block.as_parts();
     let Some((coinbase, non_coinbase)) = transactions.split_first() else {
@@ -152,7 +161,8 @@ fn prepare_block(state: &State, candidate: &Candidate) -> Result<PreparedBlock, 
     }
     insert_spendable_outputs(&mut overlay, coinbase, txids[0], height, true);
 
-    let count_p2sh_and_witness = !state.consensus.is_no_script_flags_exception(candidate.hash);
+    let count_p2sh_and_witness =
+        (flags & (bitcoinkernel::VERIFY_P2SH | bitcoinkernel::VERIFY_WITNESS)) != 0;
     let enforce_bip68 = height >= state.consensus.csv_height;
 
     for (offset, tx) in non_coinbase.iter().enumerate() {
@@ -382,6 +392,114 @@ fn insert_spendable_outputs(
             }),
         );
     }
+}
+
+/// Minimum number of non-coinbase transactions before spawning worker threads for Phase 2.
+const PARALLEL_VERIFY_MIN_TXS: usize = 16;
+
+/// Phase 2: verifies scripts of every non-coinbase transaction via `bitcoinkernel`.
+fn verify_block_scripts(
+    transactions: &[Transaction],
+    to_verify: &[TxToVerify],
+    flags: ScriptVerificationFlags,
+) -> Result<(), ChainError> {
+    // Leave one core free for Tokio I/O and RocksDB background work.
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get().saturating_sub(1).max(1))
+        .min(to_verify.len());
+    if workers <= 1 || to_verify.len() < PARALLEL_VERIFY_MIN_TXS {
+        for job in to_verify {
+            verify_transaction_scripts(&transactions[job.tx_index], &job.spent_outputs, flags)?;
+        }
+        return Ok(());
+    }
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let run_worker = || -> Result<(), ChainError> {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = to_verify.get(index) else {
+                return Ok(());
+            };
+            if let Err(error) =
+                verify_transaction_scripts(&transactions[job.tx_index], &job.spent_outputs, flags)
+            {
+                failed.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+    };
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            handles.push(scope.spawn(run_worker));
+        }
+        let mut first_error = run_worker().err();
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if matches!(error, ChainError::Kernel(_)) || first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Verifies every input script of one transaction. Pure and thread-safe, so Phase 2 can be
+/// parallelized across threads without locking.
+fn verify_transaction_scripts(
+    tx: &Transaction,
+    spent_outputs: &[TxOut],
+    flags: ScriptVerificationFlags,
+) -> Result<(), ChainError> {
+    let tx_bytes = encode_to_vec(tx);
+    let kernel_tx = bitcoinkernel::Transaction::new(&tx_bytes)
+        .map_err(|error| ChainError::Kernel(error.to_string()))?;
+
+    let mut prevouts = Vec::with_capacity(spent_outputs.len());
+    let mut kernel_outputs = Vec::with_capacity(spent_outputs.len());
+    for output in spent_outputs {
+        let script = bitcoinkernel::ScriptPubkey::new(output.script_pubkey.as_bytes())
+            .map_err(|error| ChainError::Kernel(error.to_string()))?;
+        let amount = i64::try_from(output.amount.to_sat())
+            .map_err(|error| ChainError::Kernel(error.to_string()))?;
+        kernel_outputs.push(bitcoinkernel::TxOut::new(&script, amount));
+        prevouts.push((script, amount));
+    }
+
+    let precomputed = bitcoinkernel::PrecomputedTransactionData::new(&kernel_tx, &kernel_outputs)
+        .map_err(|error| ChainError::Kernel(error.to_string()))?;
+
+    for (input_index, (script, amount)) in prevouts.iter().enumerate() {
+        match bitcoinkernel::verify(
+            script,
+            Some(*amount),
+            &kernel_tx,
+            input_index,
+            Some(flags),
+            &precomputed,
+        ) {
+            Ok(()) => {}
+            Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
+                return Err(consensus_error("block-script-verify-flag-failed"));
+            }
+            Err(error) => return Err(ChainError::Kernel(error.to_string())),
+        }
+    }
+    Ok(())
 }
 
 fn consensus_error(reason: &str) -> ChainError {
