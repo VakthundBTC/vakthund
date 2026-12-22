@@ -78,6 +78,8 @@ fn check_block(
     if !block.check_merkle_root() {
         return Err(invalid("bad-txnmrklroot"));
     }
+    // The only check in `store_block` that uses chain context (`height`): run before writing so a
+    // peer cannot store corrupted witnesses that `connect_block` would later blacklist.
     if height >= consensus.segwit_height {
         if !block.check_witness_commitment().0 {
             return Err(invalid("bad-witness-commitment"));

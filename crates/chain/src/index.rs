@@ -49,6 +49,12 @@ impl Index {
             .is_some_and(|entry| entry.hash == hash)
     }
 
+    /// The active-chain entry at this height.
+    pub fn active_entry(&self, height: BlockHeight) -> Option<ActiveEntry> {
+        let position = usize::try_from(height.to_u32()).ok()?;
+        self.active.get(position).copied()
+    }
+
     /// The header at this height on the active chain.
     pub fn header_at(&self, height: BlockHeight) -> Option<&HeaderEntry> {
         let position = usize::try_from(height.to_u32()).ok()?;
