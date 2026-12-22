@@ -17,7 +17,7 @@ use interfaces::chain::{ChainError, Coin, HeaderEntry, RejectReason, Tip};
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::requests::ConnectBlockRequest;
 use crate::state::State;
-use crate::tables::{Blocks, Coins};
+use crate::tables::{Active, ActiveEntry, Blocks, Coins, Meta, MetaKey, TipRecord, Undo};
 
 struct Candidate {
     hash: BlockHash,
@@ -35,9 +35,7 @@ struct TxToVerify {
 struct PreparedBlock {
     /// Diff over `coins` before Phase 3 commits: absent = untouched (fall back to store),
     /// `Some(coin)` = created in this block, `None` = spent tombstone (blocks store fallback).
-    #[expect(dead_code, reason = "consumed by Phase 3 (atomic commit)")]
     overlay: HashMap<OutPoint, Option<Coin>>,
-    #[expect(dead_code, reason = "consumed by Phase 3 (atomic commit)")]
     undo: Vec<Coin>,
     to_verify: Vec<TxToVerify>,
 }
@@ -53,7 +51,7 @@ pub fn connect_block(
         .script_flags(candidate.entry.height, candidate.hash);
     let prepared = prepare_block(state, &candidate, flags)?;
     verify_block_scripts(candidate.block.as_parts().1, &prepared.to_verify, flags)?;
-    todo!("Phase 3 (atomic commit)")
+    commit_block(state, &candidate, &prepared)
 }
 
 /// Phase 0: preconditions and loading the candidate block from storage.
@@ -500,6 +498,59 @@ fn verify_transaction_scripts(
         }
     }
     Ok(())
+}
+
+/// Phase 3: applies the UTXO diff, undo, active entry and tip move in one batch, then updates the
+/// in-memory index (`docs/architecture/storage.md`, "Connecting a block to the tip block").
+fn commit_block(
+    state: &State,
+    candidate: &Candidate,
+    prepared: &PreparedBlock,
+) -> Result<Tip, ChainError> {
+    let mut batch = state.store.batch();
+    for (outpoint, coin) in &prepared.overlay {
+        match coin {
+            Some(coin) => batch
+                .put::<Coins>(outpoint, coin)
+                .map_err(|error| ChainError::Storage(error.to_string()))?,
+            None => batch
+                .delete::<Coins>(outpoint)
+                .map_err(|error| ChainError::Storage(error.to_string()))?,
+        }
+    }
+    batch
+        .put::<Undo>(&candidate.hash, &prepared.undo)
+        .map_err(|error| ChainError::Storage(error.to_string()))?;
+
+    // Held across the write, so no other call sees the store and the index disagree.
+    let mut index = state.index.write().map_err(|_| ChainError::Stopped)?;
+    let active_entry = ActiveEntry {
+        hash: candidate.hash,
+        time: candidate.entry.header.time,
+        median_time_past: index.next_median_time_past(candidate.entry.header.time),
+    };
+    batch
+        .put::<Active>(&candidate.entry.height, &active_entry)
+        .map_err(|error| ChainError::Storage(error.to_string()))?;
+    batch
+        .put::<Meta>(
+            &MetaKey::Tip,
+            &TipRecord {
+                hash: candidate.hash,
+                height: candidate.entry.height,
+            },
+        )
+        .map_err(|error| ChainError::Storage(error.to_string()))?;
+    batch
+        .write()
+        .map_err(|error| ChainError::Storage(error.to_string()))?;
+    index.push_active(active_entry);
+
+    Ok(Tip {
+        hash: candidate.hash,
+        height: candidate.entry.height,
+        chain_work: candidate.entry.chain_work,
+    })
 }
 
 fn consensus_error(reason: &str) -> ChainError {

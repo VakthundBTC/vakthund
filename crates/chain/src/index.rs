@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use bitcoin::{BlockHash, BlockHeight};
+use bitcoin::{BlockHash, BlockHeight, BlockMtp, BlockTime};
 use interfaces::chain::{HeaderEntry, Tip};
 use store::{Store, StoreError};
 
+use crate::consensus::MEDIAN_TIME_SPAN;
 use crate::tables::{Active, ActiveEntry, Headers};
 
 pub struct Index {
@@ -31,6 +32,11 @@ impl Index {
         self.headers.insert(hash, entry);
     }
 
+    /// Only after the entry is written to the store.
+    pub fn push_active(&mut self, entry: ActiveEntry) {
+        self.active.push(entry);
+    }
+
     /// Only after the tip's `active` record is removed from the store.
     pub fn pop_active(&mut self) {
         self.active.pop();
@@ -53,6 +59,19 @@ impl Index {
     pub fn active_entry(&self, height: BlockHeight) -> Option<ActiveEntry> {
         let position = usize::try_from(height.to_u32()).ok()?;
         self.active.get(position).copied()
+    }
+
+    /// Median time past of a candidate block with `time` extending the active tip (its timestamp
+    /// plus up to `MEDIAN_TIME_SPAN - 1` preceding active timestamps).
+    pub fn next_median_time_past(&self, time: BlockTime) -> BlockMtp {
+        let take = self.active.len().min(MEDIAN_TIME_SPAN - 1);
+        let mut times = Vec::with_capacity(take + 1);
+        times.push(time.to_u32());
+        for entry in &self.active[self.active.len() - take..] {
+            times.push(entry.time.to_u32());
+        }
+        times.sort_unstable();
+        BlockMtp::from_u32(times[times.len() / 2])
     }
 
     /// The header at this height on the active chain.
