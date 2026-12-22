@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
+use interfaces::chain::ChainError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task;
 
 use crate::error::Error;
 use crate::handlers;
-use crate::requests::{CriticalRequest, OrdinaryRequest, Request};
+use crate::requests::{CriticalRequest, OrdinaryRequest, Reply, Request};
 use crate::state::State;
 
 pub struct Workers {
@@ -37,48 +38,61 @@ impl Workers {
 async fn serve<R: Send + 'static>(
     state: Arc<State>,
     mut requests: UnboundedReceiver<R>,
-    handle: fn(&State, R),
+    handle: fn(&State, R) -> Result<(), ChainError>,
 ) -> Result<(), Error> {
     while let Some(request) = requests.recv().await {
         let state = Arc::clone(&state);
-        task::spawn_blocking(move || handle(&state, request)).await?;
+        task::spawn_blocking(move || handle(&state, request)).await??;
     }
     Ok(())
 }
 
-fn handle_ordinary(state: &State, request: OrdinaryRequest) {
+fn handle_ordinary(state: &State, request: OrdinaryRequest) -> Result<(), ChainError> {
     match request {
         OrdinaryRequest::StoreHeaders(Request { call, reply }) => {
-            let _ = reply.send(handlers::store_headers(state, call));
+            finish(reply, handlers::store_headers(state, call))
         }
         OrdinaryRequest::Header(Request { call, reply }) => {
-            let _ = reply.send(handlers::header(state, call));
+            finish(reply, handlers::header(state, call))
         }
         OrdinaryRequest::HeaderAt(Request { call, reply }) => {
-            let _ = reply.send(handlers::header_at(state, call));
+            finish(reply, handlers::header_at(state, call))
         }
         OrdinaryRequest::StoreBlock(Request { call, reply }) => {
-            let _ = reply.send(handlers::store_block(state, call));
+            finish(reply, handlers::store_block(state, call))
         }
         OrdinaryRequest::Block(Request { call, reply }) => {
-            let _ = reply.send(handlers::block(state, call));
+            finish(reply, handlers::block(state, call))
         }
-        OrdinaryRequest::Tip(Request { call, reply }) => {
-            let _ = reply.send(handlers::tip(state, call));
-        }
+        OrdinaryRequest::Tip(Request { call, reply }) => finish(reply, handlers::tip(state, call)),
         OrdinaryRequest::Coin(Request { call, reply }) => {
-            let _ = reply.send(handlers::coin(state, call));
+            finish(reply, handlers::coin(state, call))
         }
     }
 }
 
-fn handle_critical(state: &State, request: CriticalRequest) {
+fn handle_critical(state: &State, request: CriticalRequest) -> Result<(), ChainError> {
     match request {
         CriticalRequest::ConnectBlock(Request { call, reply }) => {
-            let _ = reply.send(handlers::connect_block(state, call));
+            finish(reply, handlers::connect_block(state, call))
         }
         CriticalRequest::DisconnectTip(Request { call, reply }) => {
-            let _ = reply.send(handlers::disconnect_tip(state, call));
+            finish(reply, handlers::disconnect_tip(state, call))
         }
+    }
+}
+
+/// Replies to the caller and propagates fatal node failures to stop the workers even if the
+/// caller stopped waiting (`docs/modules/chain/README.md`, "Execution").
+fn finish<T>(reply: Reply<T>, result: Result<T, ChainError>) -> Result<(), ChainError> {
+    let fatal = result
+        .as_ref()
+        .err()
+        .filter(|error| error.is_fatal())
+        .cloned();
+    let _ = reply.send(result);
+    match fatal {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }

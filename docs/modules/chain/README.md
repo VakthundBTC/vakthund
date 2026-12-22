@@ -126,7 +126,7 @@ Checks run in `store_block` (a rejection returns `invalid-block` and does not bl
 - non-empty block, block weight limit (4 000 000 WU), exactly one coinbase at position 0;
 - `CheckTransaction` for every transaction (non-empty inputs and outputs, output sum within `MAX_MONEY`, no duplicate
   inputs, coinbase `scriptSig` 2..=100 bytes, no null prevout in non-coinbase transactions);
-- Merkle root and no duplicate transactions (`bad-txnmrklroot`);
+- Merkle root and no Merkle-tree duplicate mutation (`bad-txnmrklroot`);
 - BIP141 witness commitment from `segwit_height` onward (`bad-witness-commitment`), and no witness data before
   `segwit_height` (`unexpected-witness`);
 - legacy sigop limit (`bad-blk-sigops`).
@@ -149,15 +149,17 @@ set. A failure means the block is invalid by consensus:
 - script verification of every input;
 - coinbase outputs at most subsidy plus fees.
 
-Rejections carry Bitcoin Core's reject reason (`high-hash`, `bad-diffbits`, `bad-txnmrklroot`,
-`bad-txns-inputs-missingorspent`, `bad-cb-amount`, etc.).
+Header and contextual block rejections carry Bitcoin Core's reject reasons (`high-hash`, `bad-diffbits`,
+`bad-txns-inputs-missingorspent`, `bad-cb-amount`, etc.); `store_block` groups weight, Merkle-mutation and witness
+commitment failures under the labels listed above.
 
 ---
 
 ## Interface
 
-Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` are executed one at a time;
-other calls may run concurrently with each other and with them ([execution](#execution)).
+Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` run one at a time in the
+critical pool; all other calls run one at a time in the ordinary pool, concurrently with the critical pool
+([execution](#execution)).
 
 ### Headers
 

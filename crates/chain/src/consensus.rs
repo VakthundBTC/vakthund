@@ -18,9 +18,8 @@ pub const BIP30_REACTIVATION_HEIGHT: BlockHeight = BlockHeight::from_u32(1_983_7
 pub const MAX_SCRIPT_SIZE: usize = 10_000;
 
 pub struct Consensus {
-    pub network: Network,
-    /// rust-bitcoin's parameters: proof of work, the BIP34, BIP65 and BIP66 heights and BIP94.
-    /// The fields below are the constants it does not have.
+    /// rust-bitcoin's parameters: network, proof of work, the BIP34, BIP65 and BIP66 heights and
+    /// BIP94. The fields below are the constants it does not have.
     pub params: Params,
     /// Main only: the hash of the block at the BIP34 height.
     pub bip34_hash: Option<BlockHash>,
@@ -38,7 +37,6 @@ impl Consensus {
     pub fn new(network: Network) -> Option<Self> {
         let consensus = match network {
             Network::Bitcoin => Self {
-                network,
                 params: Params::MAINNET,
                 bip34_hash: Some(BlockHash::from_byte_array(MAIN_BIP34_HASH)),
                 csv_height: BlockHeight::from_u32(419_328),
@@ -46,23 +44,17 @@ impl Consensus {
                 halving_interval: 210_000,
             },
             Network::Testnet(TestnetVersion::V4) => {
-                Self::test(network, Params::TESTNET4, BlockHeight::from_u32(1), 210_000)
+                Self::test(Params::TESTNET4, BlockHeight::from_u32(1), 210_000)
             }
-            Network::Regtest => Self::test(network, Params::REGTEST, BlockHeight::ZERO, 150),
+            Network::Regtest => Self::test(Params::REGTEST, BlockHeight::ZERO, 150),
             Network::Testnet(_) | Network::Signet => return None,
         };
         Some(consensus)
     }
 
     /// The constants testnet4 and regtest share: CSV from height 1.
-    fn test(
-        network: Network,
-        params: Params,
-        segwit_height: BlockHeight,
-        halving_interval: u32,
-    ) -> Self {
+    fn test(params: Params, segwit_height: BlockHeight, halving_interval: u32) -> Self {
         Self {
-            network,
             params,
             bip34_hash: None,
             csv_height: BlockHeight::from_u32(1),
@@ -83,7 +75,7 @@ impl Consensus {
 
     /// The two historical mainnet blocks allowed to overwrite unspent coinbase outputs.
     pub fn is_bip30_exception(&self, height: BlockHeight, hash: BlockHash) -> bool {
-        if self.network != Network::Bitcoin {
+        if self.params.network != Network::Bitcoin {
             return false;
         }
         (height == BlockHeight::from_u32(91_842)
@@ -95,11 +87,11 @@ impl Consensus {
     /// Script verification flags for a block, as Bitcoin Core's `GetBlockScriptFlags`
     /// (`docs/modules/chain/README.md`, "Consensus parameters").
     pub fn script_flags(&self, height: BlockHeight, hash: BlockHash) -> ScriptVerificationFlags {
-        let mut flags = if self.network == Network::Bitcoin
+        let mut flags = if self.params.network == Network::Bitcoin
             && hash == BlockHash::from_byte_array(MAIN_NO_SCRIPT_FLAGS_EXCEPTION)
         {
             bitcoinkernel::VERIFY_NONE
-        } else if self.network == Network::Bitcoin
+        } else if self.params.network == Network::Bitcoin
             && hash == BlockHash::from_byte_array(MAIN_TAPROOT_EXCEPTION)
         {
             bitcoinkernel::VERIFY_P2SH | bitcoinkernel::VERIFY_WITNESS
@@ -156,7 +148,7 @@ const MAIN_BIP30_EXCEPTION_91880: [u8; 32] =
 /// preimage is not a valid redeemScript, so Core overrides its base flags to `VERIFY_NONE`.
 const MAIN_NO_SCRIPT_FLAGS_EXCEPTION: [u8; 32] =
     hash_from_display_hex(b"00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22");
-/// Mainnet block 681,406: mined before Taproot activated, it spends a witness v1 output under
+/// Mainnet block 692,261: mined before Taproot activated, it spends a witness v1 output under
 /// pre-Taproot rules, so Core overrides its base flags to `VERIFY_P2SH | VERIFY_WITNESS`.
 const MAIN_TAPROOT_EXCEPTION: [u8; 32] =
     hash_from_display_hex(b"0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad");

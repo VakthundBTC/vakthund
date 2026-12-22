@@ -76,10 +76,13 @@ headers are stored.
 
 Check the block is already in `blocks`. The `chain` writes one batch:
 
-1. save new outputs to the `coins`;
-2. remove spent outputs from `coins`, create corresponding `undo` for the block;
-3. set `active` at the block's height;
-4. set `meta.tip` = the block hash and height.
+- apply the net per-outpoint UTXO diff to `coins` (put spendable new outputs not spent in the same block, delete
+  persistent spent outputs; provably unspendable outputs and outputs both created and spent in the same block are not
+  written);
+- store the block's `undo` entry with every non-coinbase spent coin in forward input order (including coins created
+  earlier in the same block);
+- set `active` at the block's height;
+- set `meta.tip` = the block hash and height.
 
 ### Disconnecting the tip block
 

@@ -2,13 +2,13 @@
 //! "Genesis").
 
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bitcoin::block::HeaderExt as _;
 use bitcoin::constants::genesis_block;
 use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHeight, BlockMtp, Network};
-use interfaces::chain::HeaderEntry;
+use interfaces::chain::{ChainError, HeaderEntry};
 use store::{Store, StoreError, Table};
 
 use crate::ChainConfig;
@@ -46,6 +46,14 @@ impl State {
             store,
             index,
         })
+    }
+
+    pub fn read_index(&self) -> Result<RwLockReadGuard<'_, Index>, ChainError> {
+        self.index.read().map_err(|_| ChainError::Stopped)
+    }
+
+    pub fn write_index(&self) -> Result<RwLockWriteGuard<'_, Index>, ChainError> {
+        self.index.write().map_err(|_| ChainError::Stopped)
     }
 }
 

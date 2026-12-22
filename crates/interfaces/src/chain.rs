@@ -84,13 +84,50 @@ pub enum ChainError {
     Stopped,
 }
 
+impl ChainError {
+    pub fn invalid_header(index: usize, reason: impl Into<String>) -> Self {
+        Self::InvalidHeader {
+            index,
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    pub fn invalid_block(reason: impl Into<String>) -> Self {
+        Self::InvalidBlock {
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    pub fn consensus(reason: impl Into<String>) -> Self {
+        Self::Consensus {
+            reason: RejectReason(reason.into()),
+        }
+    }
+
+    /// Whether this error is a node failure (the node must stop) rather than a validation or
+    /// precondition rejection.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::Storage(_) | Self::Clock(_) | Self::Kernel(_) | Self::Stopped => true,
+            Self::UnknownHeader
+            | Self::NotConnected
+            | Self::InvalidHeader { .. }
+            | Self::NoBlock
+            | Self::NotSequential
+            | Self::InvalidBlock { .. }
+            | Self::Consensus { .. }
+            | Self::TipIsGenesis
+            | Self::NotEnoughWork(_) => false,
+        }
+    }
+}
+
 /// Every call can also return `Storage` or `Stopped`, `store_headers` also `Clock`, and
 /// `connect_block` also `Kernel`: node failures. Every other error is a rejection that writes
 /// nothing.
 pub trait Chain: Send + Sync {
-    /// Headers in chain order, each extending the previous.
-    /// Performs validation.
-    /// Also ejects if the last header's chain work is less or equal than `min_chain_work`.
+    /// Headers in chain order, each extending the previous. Rejects if the last header's chain
+    /// work is not greater than `min_chain_work`.
     ///
     /// Errors: `NotConnected`, `InvalidHeader`, `NotEnoughWork`.
     fn store_headers(

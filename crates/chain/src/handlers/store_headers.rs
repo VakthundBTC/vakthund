@@ -6,9 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bitcoin::block::{Header, HeaderExt as _};
 use bitcoin::pow::{CompactTargetExt as _, TargetExt as _, Work};
 use bitcoin::{BlockHash, BlockHeight, BlockMtp, CompactTarget, Target};
-use interfaces::chain::{ChainError, HeaderEntry, RejectReason, ValidatedHeaders};
+use interfaces::chain::{ChainError, HeaderEntry, ValidatedHeaders};
 
 use crate::consensus::{Consensus, MAX_FUTURE_BLOCK_TIME, MAX_TIMEWARP, MEDIAN_TIME_SPAN};
+use crate::handlers::StorageResultExt as _;
 use crate::index::Index;
 use crate::requests::StoreHeadersRequest;
 use crate::state::State;
@@ -29,13 +30,12 @@ pub fn store_headers(
         .map_err(|error| ChainError::Clock(error.to_string()))?;
     let now = i64::try_from(since_epoch.as_secs())
         .map_err(|error| ChainError::Clock(error.to_string()))?;
-    let first = headers.first().ok_or_else(|| ChainError::InvalidHeader {
-        index: 0,
-        reason: RejectReason("no-headers".into()),
-    })?;
+    let first = headers
+        .first()
+        .ok_or_else(|| ChainError::invalid_header(0, "no-headers"))?;
     // Only the single ordinary worker writes headers, so a read lock is enough for validation.
     let (first_height, branch) = {
-        let index = state.index.read().map_err(|_| ChainError::Stopped)?;
+        let index = state.read_index()?;
         let parent = index
             .header(&first.prev_blockhash)
             .ok_or(ChainError::NotConnected)?
@@ -62,19 +62,24 @@ pub fn store_headers(
         return Err(ChainError::NotEnoughWork(last_chain_work));
     }
     if branch.len() > 1 {
-        let mut batch = state.store.batch();
-        for (hash, entry) in branch.iter().skip(1) {
-            batch
-                .put::<Headers>(hash, entry)
-                .map_err(|error| ChainError::Storage(error.to_string()))?;
-        }
         // Held across the write, so no other call sees the store and the index disagree.
-        let mut index = state.index.write().map_err(|_| ChainError::Stopped)?;
-        batch
-            .write()
-            .map_err(|error| ChainError::Storage(error.to_string()))?;
-        for (hash, entry) in branch.into_iter().skip(1) {
-            index.insert_header(hash, entry);
+        let mut index = state.write_index()?;
+        // Skip any header stored concurrently after the read lock was released, so `has_block` is
+        // never overwritten with `false`.
+        let new_entries: Vec<(BlockHash, HeaderEntry)> = branch
+            .into_iter()
+            .skip(1)
+            .filter(|(hash, _)| index.header(hash).is_none())
+            .collect();
+        if !new_entries.is_empty() {
+            let mut batch = state.store.batch();
+            for (hash, entry) in &new_entries {
+                batch.put::<Headers>(hash, entry).or_storage()?;
+            }
+            batch.write().or_storage()?;
+            for (hash, entry) in new_entries {
+                index.insert_header(hash, entry);
+            }
         }
     }
     Ok(ValidatedHeaders {
@@ -120,10 +125,10 @@ impl<'a> HeaderValidationContext<'a> {
             .last()
             .is_none_or(|(parent_hash, _)| *parent_hash != header.prev_blockhash)
         {
-            return Err(ChainError::InvalidHeader {
+            return Err(ChainError::invalid_header(
                 index,
-                reason: RejectReason("non-continuous headers sequence".into()),
-            });
+                "non-continuous headers sequence",
+            ));
         }
         let hash = header.block_hash();
         // The header can already be stored, so the index is checked first.
@@ -146,9 +151,7 @@ impl<'a> HeaderValidationContext<'a> {
             .ok_or_else(|| ChainError::Storage("the branch is empty".into()))
     }
 
-    /// The checks of Bitcoin Core's `CheckBlockHeader` and `ContextualCheckBlockHeader`, in its
-    /// order. Returns the header's entry. `branch` ends with the header's parent, `index` is the
-    /// header's position in the call's input, `now` the current time in seconds since the epoch.
+    /// Bitcoin Core's `CheckBlockHeader` and `ContextualCheckBlockHeader`, in its order.
     fn check_header(
         &self,
         new_header: &Header,
@@ -181,16 +184,10 @@ impl<'a> HeaderValidationContext<'a> {
             && target <= self.consensus.params.max_attainable_target
             && target.is_met_by(hash);
         if !meets_target {
-            return Err(ChainError::InvalidHeader {
-                index,
-                reason: RejectReason("high-hash".into()),
-            });
+            return Err(ChainError::invalid_header(index, "high-hash"));
         }
         if new_header.bits != self.required_bits(new_header)? {
-            return Err(ChainError::InvalidHeader {
-                index,
-                reason: RejectReason("bad-diffbits".into()),
-            });
+            return Err(ChainError::invalid_header(index, "bad-diffbits"));
         }
         Ok(())
     }
@@ -259,26 +256,17 @@ impl<'a> HeaderValidationContext<'a> {
             .median_time_past()
             .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
         if time <= i64::from(median_time_past.to_u32()) {
-            return Err(ChainError::InvalidHeader {
-                index,
-                reason: RejectReason("time-too-old".into()),
-            });
+            return Err(ChainError::invalid_header(index, "time-too-old"));
         }
         let interval = self.consensus.params.difficulty_adjustment_interval();
         if self.consensus.params.enforce_bip94
             && (parent.height.to_u32() + 1).is_multiple_of(interval)
             && time < i64::from(parent.header.time.to_u32()) - MAX_TIMEWARP
         {
-            return Err(ChainError::InvalidHeader {
-                index,
-                reason: RejectReason("time-timewarp-attack".into()),
-            });
+            return Err(ChainError::invalid_header(index, "time-timewarp-attack"));
         }
         if time > self.now + MAX_FUTURE_BLOCK_TIME {
-            return Err(ChainError::InvalidHeader {
-                index,
-                reason: RejectReason("time-too-new".into()),
-            });
+            return Err(ChainError::invalid_header(index, "time-too-new"));
         }
         Ok(())
     }
@@ -295,10 +283,10 @@ impl<'a> HeaderValidationContext<'a> {
             || (version < 3 && height >= self.consensus.params.bip66_height)
             || (version < 4 && height >= self.consensus.params.bip65_height);
         if outdated {
-            return Err(ChainError::InvalidHeader {
+            return Err(ChainError::invalid_header(
                 index,
-                reason: RejectReason(format!("bad-version(0x{version:08x})")),
-            });
+                format!("bad-version(0x{version:08x})"),
+            ));
         }
         Ok(())
     }

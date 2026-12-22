@@ -1,4 +1,5 @@
 use bitcoin::Network;
+use interfaces::chain::ChainError;
 use store::StoreError;
 use tokio::task::JoinError;
 
@@ -10,4 +11,6 @@ pub enum Error {
     Store(#[from] StoreError),
     #[error("handler failed: {0}")]
     Handler(#[from] JoinError),
+    #[error("chain: {0}")]
+    Chain(#[from] ChainError),
 }
