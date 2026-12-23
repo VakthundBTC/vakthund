@@ -32,6 +32,8 @@ use crate::routing::Command;
 
 /// For the TCP connection and the features exchange together.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// For writing a single P2P frame; bounds stalls when a peer stops reading.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 70016, the version Bitcoin Core sends.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::WTXID_RELAY_VERSION;
 const USER_AGENT: &str = concat!("/vakthund:", env!("CARGO_PKG_VERSION"), "/");
@@ -80,7 +82,8 @@ impl ConnectionHandle {
     }
 }
 
-/// The task ends when `token` is cancelled; `tracker` lets [`interfaces::net::Net::stop`] wait for it.
+/// The task ends gracefully when `token` is cancelled and is aborted immediately when `aborted`
+/// is cancelled; `tracker` lets [`interfaces::net::Net::stop`] wait for it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's whole configuration"
@@ -94,6 +97,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
     queue: Arc<Q>,
     reports: mpsc::UnboundedSender<Report>,
     token: CancellationToken,
+    aborted: CancellationToken,
     tracker: &TaskTracker,
 ) -> ConnectionHandle {
     let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel();
@@ -105,7 +109,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
         reports,
         token: token.clone(),
     };
-    tracker.spawn(async move {
+    tracker.spawn(aborted.run_until_cancelled_owned(async move {
         loop {
             let error = match connection.run(address, &mut outgoing_rx).await {
                 Ok(()) => return,
@@ -125,7 +129,7 @@ pub fn spawn<Q: MessageQueue + 'static>(
             while outgoing_rx.try_recv().is_ok() {}
             connection.report(Event::Reconnecting);
         }
-    });
+    }));
     ConnectionHandle { outgoing, token }
 }
 
@@ -287,7 +291,12 @@ impl<Q: MessageQueue> Connection<Q> {
         payload: &[u8],
     ) -> Result<(), Error> {
         let command = command.to_command_string()?;
-        write_frame(writer, self.magic, command, payload).await
+        time::timeout(
+            WRITE_TIMEOUT,
+            write_frame(writer, self.magic, command, payload),
+        )
+        .await
+        .map_err(|_| Error::WriteTimeout)?
     }
 
     fn report(&self, event: Event) {

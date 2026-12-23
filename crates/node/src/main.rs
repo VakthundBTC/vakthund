@@ -1,14 +1,17 @@
 use std::env;
 use std::io;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::sync::Arc;
 
+use block_sync::BlockSync;
+use interfaces::block_sync::BlockSync as _;
+use interfaces::chain::{Chain as _, ChainError};
 use interfaces::net::{Net, NetError};
-use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use net::NetManager;
 use node::config::Config;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::task::JoinError;
 
 #[derive(Debug, thiserror::Error)]
 enum NodeError {
@@ -16,24 +19,16 @@ enum NodeError {
     Net(#[from] net::Error),
     #[error("net: {0}")]
     NetCall(#[from] NetError),
+    #[error("net task failed: {0}")]
+    NetTask(JoinError),
+    #[error("chain: {0}")]
+    Chain(#[from] chain::Error),
+    #[error("block-sync: {0}")]
+    BlockSync(#[from] block_sync::Error),
+    #[error("block-sync task failed: {0}")]
+    BlockSyncTask(JoinError),
     #[error("signal handler: {0}")]
     Signal(io::Error),
-}
-
-/// Stands in for the block-sync queue until `block-sync` exists: prints the messages and drops
-/// them.
-struct PrintQueue;
-
-impl MessageQueue for PrintQueue {
-    fn push(&self, message: RoutedMessage) -> Result<(), QueueError> {
-        println!(
-            "{:?}: {} ({} bytes)",
-            message.peer,
-            message.command,
-            message.payload.len()
-        );
-        Ok(())
-    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -58,17 +53,140 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Runs until SIGINT or SIGTERM, or a node failure.
+/// Runs `net`, `chain` and `block-sync` until SIGINT, SIGTERM, or a node failure.
 async fn run(config: Config) -> Result<(), NodeError> {
+    // Register signal handlers before opening stores so early signals are captured and a second
+    // signal during graceful shutdown can force an immediate exit.
+    let mut signals = ShutdownSignals::install().map_err(NodeError::Signal)?;
+
     let dir = config.datadir.join(config.network.to_core_arg());
-    let net = NetManager::open(&config.net, config.network, &dir, Arc::new(PrintQueue))?;
-    let mut terminate = signal(SignalKind::terminate()).map_err(NodeError::Signal)?;
-    let result = tokio::select! {
-        result = net.run() => result.map_err(NodeError::from),
-        result = tokio::signal::ctrl_c() => result.map_err(NodeError::Signal),
-        _ = terminate.recv() => Ok(()),
+    let (announcements_tx, announcements_rx) = block_sync::queue();
+    let (chain_handle, chain_workers) = chain::open(&config.chain, config.network, &dir)?;
+    let net = Arc::new(NetManager::open(
+        &config.net,
+        config.network,
+        &dir,
+        Arc::new(announcements_tx),
+    )?);
+    let (sync_handle, block_sync) = BlockSync::new(
+        Arc::clone(&net),
+        chain_handle.clone(),
+        &config.block_sync,
+        config.network,
+    );
+
+    let mut chain_task = tokio::spawn(chain_workers.run());
+    let mut sync_task = tokio::spawn(block_sync.run(announcements_rx));
+    let net_for_task = Arc::clone(&net);
+    let mut net_task = tokio::spawn(async move { net_for_task.run().await });
+
+    let (trigger, net_done, sync_done, chain_done) = tokio::select! {
+        result = &mut net_task => (flatten_net(result), true, false, false),
+        result = &mut sync_task => (flatten_sync(result), false, true, false),
+        result = &mut chain_task => (flatten_chain(result), false, false, true),
+        () = signals.recv() => (Ok(()), false, false, false),
     };
-    // Also on a node failure: the connections are closed before the process exits.
-    let stopped = net.stop().await.map_err(NodeError::from);
-    result.and(stopped)
+
+    // Reverse-dependency shutdown: stop `block-sync` and `net` together so an in-flight P2P
+    // request unblocks immediately, then stop `chain` and wait for its workers to finish.
+    let shutdown = async {
+        let ((), net_stop) = tokio::join!(sync_handle.stop(), net.stop());
+        let net_stop = net_stop.map_err(NodeError::from);
+        let net_res = if net_done {
+            Ok(())
+        } else {
+            flatten_net(net_task.await)
+        };
+        let sync_res = if sync_done {
+            Ok(())
+        } else {
+            flatten_sync(sync_task.await)
+        };
+        chain_handle.stop();
+        let chain_res = if chain_done {
+            Ok(())
+        } else {
+            flatten_chain(chain_task.await)
+        };
+        (net_stop, net_res, sync_res, chain_res)
+    };
+
+    let (net_stop, net_res, sync_res, chain_res) = tokio::select! {
+        outcomes = shutdown => outcomes,
+        () = signals.recv() => {
+            eprintln!("shutdown interrupted by signal, forcing exit");
+            // Safe: every store mutation is a single atomic batch. Returning would still block on
+            // running `spawn_blocking` handlers when dropping the runtime.
+            process::exit(1);
+        }
+    };
+
+    let mut errors: Vec<NodeError> = [trigger, chain_res, net_res, sync_res, net_stop]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    // Prefer a root-cause error over a consequential `ChainError::Stopped` observed by
+    // `block-sync` when a `chain` handler failed or panicked.
+    let primary_index = errors
+        .iter()
+        .position(|error| !is_consequential_stop(error))
+        .unwrap_or(0);
+    let primary = errors.remove(primary_index);
+    for error in errors {
+        eprintln!("{error}");
+    }
+    Err(primary)
+}
+
+/// Persistent Unix `SIGINT` / `SIGTERM` listeners shared between normal execution and shutdown.
+struct ShutdownSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self, io::Error> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+    }
+}
+
+fn is_consequential_stop(error: &NodeError) -> bool {
+    matches!(
+        error,
+        NodeError::BlockSync(block_sync::Error::Chain(ChainError::Stopped))
+    )
+}
+
+fn flatten_net(result: Result<Result<(), net::Error>, JoinError>) -> Result<(), NodeError> {
+    match result {
+        Ok(inner) => inner.map_err(NodeError::from),
+        Err(error) => Err(NodeError::NetTask(error)),
+    }
+}
+
+fn flatten_sync(result: Result<Result<(), block_sync::Error>, JoinError>) -> Result<(), NodeError> {
+    match result {
+        Ok(inner) => inner.map_err(NodeError::from),
+        Err(error) => Err(NodeError::BlockSyncTask(error)),
+    }
+}
+
+fn flatten_chain(result: Result<Result<(), chain::Error>, JoinError>) -> Result<(), NodeError> {
+    match result {
+        Ok(inner) => inner.map_err(NodeError::from),
+        Err(error) => Err(NodeError::Chain(chain::Error::Handler(error))),
+    }
 }

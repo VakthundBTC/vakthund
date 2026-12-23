@@ -177,4 +177,8 @@ pub trait Chain: Send + Sync {
         &self,
         outpoint: OutPoint,
     ) -> impl Future<Output = Result<Option<Coin>, ChainError>> + Send;
+
+    /// Queues a stop on every worker pool so previously queued calls finish before the workers
+    /// exit. Idempotent.
+    fn stop(&self);
 }

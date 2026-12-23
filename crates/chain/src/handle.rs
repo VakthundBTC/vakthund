@@ -97,6 +97,11 @@ impl Chain for ChainHandle {
         )
         .await
     }
+
+    fn stop(&self) {
+        let _ = self.ordinary.send(OrdinaryRequest::Stop);
+        let _ = self.critical.send(CriticalRequest::Stop);
+    }
 }
 
 /// Wraps the input in its pool's request with `variant`, sends it and awaits the answer.
