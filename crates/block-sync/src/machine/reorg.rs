@@ -21,6 +21,7 @@ pub enum State {
 pub enum Event {
     Fork,
     Append,
+    MoreBlocks,
     OldBlocksReverted,
     BlockRejected,
     NewBlocksReverted,
@@ -34,6 +35,8 @@ pub struct ReorgMachine<N, C> {
     /// The active chain's blocks after the LCA, in height order; recorded in Start. k is their
     /// number.
     old_blocks: Vec<BlockHash>,
+    /// Index of the next block to connect in `new_blocks` or `old_blocks`.
+    next_block: usize,
 
     /// State machine state
     state: State,
@@ -48,6 +51,7 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
             lca: fork.lca,
             new_blocks: fork.blocks,
             old_blocks: Vec::new(),
+            next_block: 0,
         }
     }
 
@@ -61,6 +65,7 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
 
         let tip = self.ctx.chain.tip().await?;
         self.old_blocks.clear();
+        self.next_block = 0;
 
         for height in lca.height.to_u32() + 1..=tip.height.to_u32() {
             let entry = self
@@ -81,37 +86,47 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
     }
 
     async fn revert_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        let mut tip = self.ctx.chain.tip().await?;
-        while tip.hash != self.lca {
-            tip = self.ctx.chain.disconnect_tip().await?;
+        let tip = self.ctx.chain.disconnect_tip().await?;
+        if tip.hash == self.lca {
+            Ok(Outcome::Event(Event::OldBlocksReverted))
+        } else {
+            Ok(Outcome::Event(Event::MoreBlocks))
         }
-
-        Ok(Outcome::Event(Event::OldBlocksReverted))
     }
 
     /// Only `Consensus` is a rejection of the block; any other error means the chain is not
     /// what the machine expects: a node failure.
     async fn connect_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        for &hash in &self.new_blocks {
-            match self.ctx.chain.connect_block(hash).await {
-                Ok(_) => {}
-                Err(ChainError::Consensus { .. }) => {
-                    self.ctx.invalid_blocks.insert(hash);
-                    return Ok(Outcome::Event(Event::BlockRejected));
+        let Some(&hash) = self.new_blocks.get(self.next_block) else {
+            return Ok(Outcome::ModeChange(Mode::Standard));
+        };
+        match self.ctx.chain.connect_block(hash).await {
+            Ok(_) => {
+                self.next_block += 1;
+                if self.next_block < self.new_blocks.len() {
+                    Ok(Outcome::Event(Event::MoreBlocks))
+                } else {
+                    Ok(Outcome::ModeChange(Mode::Standard))
                 }
-                Err(error) => return Err(error.into()),
             }
+            Err(ChainError::Consensus { .. }) => {
+                self.ctx.invalid_blocks.insert(hash);
+                Ok(Outcome::Event(Event::BlockRejected))
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(Outcome::ModeChange(Mode::Standard))
     }
 
     async fn revert_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
         let mut tip = self.ctx.chain.tip().await?;
-
-        while tip.hash != self.lca {
+        if tip.hash != self.lca {
             tip = self.ctx.chain.disconnect_tip().await?;
         }
+        if tip.hash != self.lca {
+            return Ok(Outcome::Event(Event::MoreBlocks));
+        }
 
+        self.next_block = 0;
         if self.old_blocks.is_empty() {
             Ok(Outcome::ModeChange(Mode::Standard))
         } else {
@@ -121,11 +136,15 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
 
     /// A rejection is a node failure: these blocks were connected before.
     async fn connect_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        for &hash in &self.old_blocks {
+        if let Some(&hash) = self.old_blocks.get(self.next_block) {
             self.ctx.chain.connect_block(hash).await?;
+            self.next_block += 1;
         }
-
-        Ok(Outcome::ModeChange(Mode::Standard))
+        if self.next_block < self.old_blocks.len() {
+            Ok(Outcome::Event(Event::MoreBlocks))
+        } else {
+            Ok(Outcome::ModeChange(Mode::Standard))
+        }
     }
 }
 
@@ -157,9 +176,13 @@ impl<N: Net, C: Chain> StateMachine for ReorgMachine<N, C> {
         Some(match (state, event) {
             (Start, Fork) => RevertOldBlocks,
             (Start, Append) => ConnectNewBlocks,
+            (RevertOldBlocks, MoreBlocks) => RevertOldBlocks,
             (RevertOldBlocks, OldBlocksReverted) => ConnectNewBlocks,
+            (ConnectNewBlocks, MoreBlocks) => ConnectNewBlocks,
             (ConnectNewBlocks, BlockRejected) => RevertNewBlocks,
+            (RevertNewBlocks, MoreBlocks) => RevertNewBlocks,
             (RevertNewBlocks, NewBlocksReverted) => ConnectOldBlocks,
+            (ConnectOldBlocks, MoreBlocks) => ConnectOldBlocks,
             _ => return None,
         })
     }
