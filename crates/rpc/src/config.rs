@@ -5,21 +5,13 @@ use std::net::SocketAddr;
 use bitcoin::{Network, TestnetVersion};
 use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RpcConfig {
+    /// Whether to start the optional HTTP JSON-RPC server (the local Unix socket is always on).
     pub enabled: bool,
     /// Listen address; defaults to `127.0.0.1` with the network's standard RPC port when omitted.
     pub bind: Option<SocketAddr>,
-}
-
-impl Default for RpcConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            bind: None,
-        }
-    }
 }
 
 impl RpcConfig {

@@ -36,7 +36,7 @@ impl RpcServer {
     pub async fn bind<N: Net + 'static, C: Chain + 'static, B: BlockSync + 'static>(
         config: &RpcConfig,
         network: Network,
-        service: RpcService<N, C, B>,
+        service: Arc<RpcService<N, C, B>>,
     ) -> Result<Self, Error> {
         let address = config.bind_addr(network);
         let listener = TcpListener::bind(address)
@@ -44,7 +44,7 @@ impl RpcServer {
             .map_err(|source| Error::Bind { address, source })?;
         let router = Router::new()
             .route("/", post(handle_rpc::<N, C, B>))
-            .with_state(Arc::new(service));
+            .with_state(service);
         Ok(Self { listener, router })
     }
 

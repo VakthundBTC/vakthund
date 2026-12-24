@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use interfaces::chain::ChainError;
 use interfaces::net::NetError;
@@ -27,6 +28,10 @@ pub enum Error {
         address: SocketAddr,
         source: io::Error,
     },
+    #[error("cannot bind unix rpc socket at {}: {source}", path.display())]
+    BindUnix { path: PathBuf, source: io::Error },
+    #[error("unix rpc socket already in use: {}", .0.display())]
+    SocketInUse(PathBuf),
     #[error("rpc server failed: {0}")]
     Serve(io::Error),
 }

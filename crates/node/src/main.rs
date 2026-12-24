@@ -11,7 +11,7 @@ use interfaces::chain::{Chain as _, ChainError};
 use interfaces::net::{Net, NetError};
 use net::NetManager;
 use node::config::Config;
-use rpc::{RpcServer, RpcService};
+use rpc::{RpcServer, RpcService, UnixRpcServer};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -85,15 +85,16 @@ async fn run(config: Config) -> Result<(), NodeError> {
 
     let node_stop = CancellationToken::new();
     let rpc_stop = CancellationToken::new();
-    let rpc = if config.rpc.enabled {
-        let service = RpcService::new(
-            config.network,
-            Arc::clone(&net),
-            chain_handle.clone(),
-            sync_handle.clone(),
-            node_stop.clone(),
-        );
-        Some(RpcServer::bind(&config.rpc, config.network, service).await?)
+    let rpc_service = Arc::new(RpcService::new(
+        config.network,
+        Arc::clone(&net),
+        chain_handle.clone(),
+        sync_handle.clone(),
+        node_stop.clone(),
+    ));
+    let unix_rpc = UnixRpcServer::bind(rpc::socket_path(&dir), Arc::clone(&rpc_service)).await?;
+    let http_rpc = if config.rpc.enabled {
+        Some(RpcServer::bind(&config.rpc, config.network, rpc_service).await?)
     } else {
         None
     };
@@ -102,25 +103,40 @@ async fn run(config: Config) -> Result<(), NodeError> {
     let mut sync_task = tokio::spawn(block_sync.run(announcements_rx));
     let net_for_task = Arc::clone(&net);
     let mut net_task = tokio::spawn(async move { net_for_task.run().await });
-    let mut rpc_task = rpc.map(|server| tokio::spawn(server.run(rpc_stop.clone())));
+    let mut unix_rpc_task = tokio::spawn(unix_rpc.run(rpc_stop.clone()));
+    let mut http_rpc_task = http_rpc.map(|server| tokio::spawn(server.run(rpc_stop.clone())));
 
-    let (trigger, net_done, sync_done, chain_done, rpc_done) = tokio::select! {
-        result = &mut net_task => (flatten_net(result), true, false, false, false),
-        result = &mut sync_task => (flatten_sync(result), false, true, false, false),
-        result = &mut chain_task => (flatten_chain(result), false, false, true, false),
-        result = join_optional(rpc_task.as_mut()) => (flatten_rpc(result), false, false, false, true),
-        () = signals.recv() => (Ok(()), false, false, false, false),
-        () = node_stop.cancelled() => (Ok(()), false, false, false, false),
+    let (trigger, net_done, sync_done, chain_done, unix_rpc_done, http_rpc_done) = tokio::select! {
+        result = &mut net_task => (flatten_net(result), true, false, false, false, false),
+        result = &mut sync_task => (flatten_sync(result), false, true, false, false, false),
+        result = &mut chain_task => (flatten_chain(result), false, false, true, false, false),
+        result = &mut unix_rpc_task => (flatten_rpc(result), false, false, false, true, false),
+        result = join_optional(http_rpc_task.as_mut()) => {
+            (flatten_rpc(result), false, false, false, false, true)
+        }
+        () = signals.recv() => (Ok(()), false, false, false, false, false),
+        () = node_stop.cancelled() => (Ok(()), false, false, false, false, false),
     };
 
-    // Reverse-dependency shutdown: stop `rpc` first so in-flight responses (including `stop`)
-    // flush cleanly, then stop `block-sync` and `net` together, then stop `chain`.
+    // Reverse-dependency shutdown: stop RPC servers first so in-flight responses (including
+    // `stop`) flush cleanly, then stop `block-sync` and `net` together, then stop `chain`.
     let shutdown = async {
         rpc_stop.cancel();
-        let rpc_res = match (rpc_done, rpc_task) {
-            (false, Some(task)) => flatten_rpc(task.await),
-            _ => Ok(()),
-        };
+        let (unix_rpc_res, http_rpc_res) = tokio::join!(
+            async {
+                if unix_rpc_done {
+                    Ok(())
+                } else {
+                    flatten_rpc(unix_rpc_task.await)
+                }
+            },
+            async {
+                match (http_rpc_done, http_rpc_task) {
+                    (false, Some(task)) => flatten_rpc(task.await),
+                    _ => Ok(()),
+                }
+            }
+        );
         let ((), net_stop) = tokio::join!(sync_handle.stop(), net.stop());
         let net_stop = net_stop.map_err(NodeError::from);
         let net_res = if net_done {
@@ -139,10 +155,17 @@ async fn run(config: Config) -> Result<(), NodeError> {
         } else {
             flatten_chain(chain_task.await)
         };
-        (rpc_res, net_stop, net_res, sync_res, chain_res)
+        (
+            unix_rpc_res,
+            http_rpc_res,
+            net_stop,
+            net_res,
+            sync_res,
+            chain_res,
+        )
     };
 
-    let (rpc_res, net_stop, net_res, sync_res, chain_res) = tokio::select! {
+    let (unix_rpc_res, http_rpc_res, net_stop, net_res, sync_res, chain_res) = tokio::select! {
         outcomes = shutdown => outcomes,
         () = signals.recv() => {
             eprintln!("shutdown interrupted by signal, forcing exit");
@@ -152,10 +175,18 @@ async fn run(config: Config) -> Result<(), NodeError> {
         }
     };
 
-    let mut errors: Vec<NodeError> = [trigger, chain_res, net_res, sync_res, net_stop, rpc_res]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
+    let mut errors: Vec<NodeError> = [
+        trigger,
+        chain_res,
+        net_res,
+        sync_res,
+        net_stop,
+        unix_rpc_res,
+        http_rpc_res,
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
     if errors.is_empty() {
         return Ok(());
     }
