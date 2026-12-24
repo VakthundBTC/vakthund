@@ -1,4 +1,5 @@
 use std::env;
+use std::future;
 use std::io;
 use std::path::PathBuf;
 use std::process::{self, ExitCode};
@@ -10,8 +11,10 @@ use interfaces::chain::{Chain as _, ChainError};
 use interfaces::net::{Net, NetError};
 use net::NetManager;
 use node::config::Config;
+use rpc::{RpcServer, RpcService};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
 enum NodeError {
@@ -27,6 +30,10 @@ enum NodeError {
     BlockSync(#[from] block_sync::Error),
     #[error("block-sync task failed: {0}")]
     BlockSyncTask(JoinError),
+    #[error("rpc: {0}")]
+    Rpc(#[from] rpc::Error),
+    #[error("rpc task failed: {0}")]
+    RpcTask(JoinError),
     #[error("signal handler: {0}")]
     Signal(io::Error),
 }
@@ -53,7 +60,8 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Runs `net`, `chain` and `block-sync` until SIGINT, SIGTERM, or a node failure.
+/// Runs `net`, `chain`, `block-sync`, and optionally `rpc` until SIGINT, SIGTERM, an RPC `stop`,
+/// or a node failure.
 async fn run(config: Config) -> Result<(), NodeError> {
     // Register signal handlers before opening stores so early signals are captured and a second
     // signal during graceful shutdown can force an immediate exit.
@@ -75,21 +83,44 @@ async fn run(config: Config) -> Result<(), NodeError> {
         config.network,
     );
 
+    let node_stop = CancellationToken::new();
+    let rpc_stop = CancellationToken::new();
+    let rpc = if config.rpc.enabled {
+        let service = RpcService::new(
+            config.network,
+            Arc::clone(&net),
+            chain_handle.clone(),
+            sync_handle.clone(),
+            node_stop.clone(),
+        );
+        Some(RpcServer::bind(&config.rpc, config.network, service).await?)
+    } else {
+        None
+    };
+
     let mut chain_task = tokio::spawn(chain_workers.run());
     let mut sync_task = tokio::spawn(block_sync.run(announcements_rx));
     let net_for_task = Arc::clone(&net);
     let mut net_task = tokio::spawn(async move { net_for_task.run().await });
+    let mut rpc_task = rpc.map(|server| tokio::spawn(server.run(rpc_stop.clone())));
 
-    let (trigger, net_done, sync_done, chain_done) = tokio::select! {
-        result = &mut net_task => (flatten_net(result), true, false, false),
-        result = &mut sync_task => (flatten_sync(result), false, true, false),
-        result = &mut chain_task => (flatten_chain(result), false, false, true),
-        () = signals.recv() => (Ok(()), false, false, false),
+    let (trigger, net_done, sync_done, chain_done, rpc_done) = tokio::select! {
+        result = &mut net_task => (flatten_net(result), true, false, false, false),
+        result = &mut sync_task => (flatten_sync(result), false, true, false, false),
+        result = &mut chain_task => (flatten_chain(result), false, false, true, false),
+        result = join_optional(rpc_task.as_mut()) => (flatten_rpc(result), false, false, false, true),
+        () = signals.recv() => (Ok(()), false, false, false, false),
+        () = node_stop.cancelled() => (Ok(()), false, false, false, false),
     };
 
-    // Reverse-dependency shutdown: stop `block-sync` and `net` together so an in-flight P2P
-    // request unblocks immediately, then stop `chain` and wait for its workers to finish.
+    // Reverse-dependency shutdown: stop `rpc` first so in-flight responses (including `stop`)
+    // flush cleanly, then stop `block-sync` and `net` together, then stop `chain`.
     let shutdown = async {
+        rpc_stop.cancel();
+        let rpc_res = match (rpc_done, rpc_task) {
+            (false, Some(task)) => flatten_rpc(task.await),
+            _ => Ok(()),
+        };
         let ((), net_stop) = tokio::join!(sync_handle.stop(), net.stop());
         let net_stop = net_stop.map_err(NodeError::from);
         let net_res = if net_done {
@@ -108,10 +139,10 @@ async fn run(config: Config) -> Result<(), NodeError> {
         } else {
             flatten_chain(chain_task.await)
         };
-        (net_stop, net_res, sync_res, chain_res)
+        (rpc_res, net_stop, net_res, sync_res, chain_res)
     };
 
-    let (net_stop, net_res, sync_res, chain_res) = tokio::select! {
+    let (rpc_res, net_stop, net_res, sync_res, chain_res) = tokio::select! {
         outcomes = shutdown => outcomes,
         () = signals.recv() => {
             eprintln!("shutdown interrupted by signal, forcing exit");
@@ -121,7 +152,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
         }
     };
 
-    let mut errors: Vec<NodeError> = [trigger, chain_res, net_res, sync_res, net_stop]
+    let mut errors: Vec<NodeError> = [trigger, chain_res, net_res, sync_res, net_stop, rpc_res]
         .into_iter()
         .filter_map(Result::err)
         .collect();
@@ -139,6 +170,13 @@ async fn run(config: Config) -> Result<(), NodeError> {
         eprintln!("{error}");
     }
     Err(primary)
+}
+
+async fn join_optional<T>(task: Option<&mut JoinHandle<T>>) -> Result<T, JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => future::pending().await,
+    }
 }
 
 /// Persistent Unix `SIGINT` / `SIGTERM` listeners shared between normal execution and shutdown.
@@ -188,5 +226,12 @@ fn flatten_chain(result: Result<Result<(), chain::Error>, JoinError>) -> Result<
     match result {
         Ok(inner) => inner.map_err(NodeError::from),
         Err(error) => Err(NodeError::Chain(chain::Error::Handler(error))),
+    }
+}
+
+fn flatten_rpc(result: Result<Result<(), rpc::Error>, JoinError>) -> Result<(), NodeError> {
+    match result {
+        Ok(inner) => inner.map_err(NodeError::from),
+        Err(error) => Err(NodeError::RpcTask(error)),
     }
 }

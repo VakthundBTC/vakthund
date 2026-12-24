@@ -1,0 +1,17 @@
+[package]
+name = "rpc"
+description = "JSON-RPC 2.0 server and shared API types for Vakthund."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+bitcoin = { workspace = true }
+bitcoin-p2p-messages = { workspace = true }
+interfaces = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
