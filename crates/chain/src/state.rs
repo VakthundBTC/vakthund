@@ -27,7 +27,7 @@ impl State {
     /// Opens the `chain` store under `<dir>/chain/` and loads the index. On the first start, when
     /// there is no tip yet, writes the genesis.
     pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, Error> {
-        let consensus = Consensus::new(network).ok_or(Error::UnsupportedNetwork(network))?;
+        let consensus = Consensus::new(network)?;
         let tables = [
             Coins::SPEC,
             Undo::SPEC,
