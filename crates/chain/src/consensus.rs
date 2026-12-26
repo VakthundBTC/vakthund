@@ -34,7 +34,7 @@ pub struct Consensus {
 }
 
 impl Consensus {
-    /// `None` for testnet3 and signet, which v0.1 does not support.
+    /// Fails for testnet3 and signet, which v0.1 does not support.
     pub fn new(network: Network) -> Result<Self, Error> {
         let consensus = match network {
             Network::Bitcoin => Self {
