@@ -2,22 +2,21 @@ use bitcoin::{BlockHeight, OutPoint};
 use interfaces::chain::{ChainError, Tip};
 
 use crate::handlers::StorageResultExt as _;
-use crate::requests::DisconnectTipRequest;
 use crate::state::State;
 use crate::tables::{Active, Blocks, Coins, Meta, MetaKey, TipRecord, Undo};
 
 /// `docs/architecture/storage.md`, "Disconnecting the tip block".
-pub fn disconnect_tip(state: &State, _: DisconnectTipRequest) -> Result<Tip, ChainError> {
-    // Only `connect_block` and `disconnect_tip` change the active chain, and they run one at a
-    // time, so the tip read here stays the tip until the write.
+pub fn disconnect_tip(state: &State) -> Result<Tip, ChainError> {
+    // Only `connect_block` and `disconnect_tip` change the active chain, and the caller never
+    // overlaps them, so the tip read here stays the tip until the write.
     let (tip, parent_hash) = {
         let index = state.read_index()?;
         let tip = index
             .tip()
-            .ok_or_else(|| ChainError::Storage("the index has no tip".into()))?;
+            .ok_or_else(|| ChainError::storage("the index has no tip"))?;
         let entry = index
             .header(&tip.hash)
-            .ok_or_else(|| ChainError::Storage("the tip has no header entry".into()))?;
+            .ok_or_else(|| ChainError::storage("the tip has no header entry"))?;
         (tip, entry.header.prev_blockhash)
     };
     if tip.height == BlockHeight::ZERO {
@@ -27,12 +26,12 @@ pub fn disconnect_tip(state: &State, _: DisconnectTipRequest) -> Result<Tip, Cha
         .store
         .get::<Blocks>(&tip.hash)
         .or_storage()?
-        .ok_or_else(|| ChainError::Storage("the tip block is not stored".into()))?;
+        .ok_or_else(|| ChainError::storage("the tip block is not stored"))?;
     let mut spent = state
         .store
         .get::<Undo>(&tip.hash)
         .or_storage()?
-        .ok_or_else(|| ChainError::Storage("the tip block has no undo entry".into()))?;
+        .ok_or_else(|| ChainError::storage("the tip block has no undo entry"))?;
     let mut batch = state.store.batch();
     // Batch operations apply in order, so an output created and spent in this block is
     // restored by its spender first and then removed by its creator.
@@ -47,17 +46,17 @@ pub fn disconnect_tip(state: &State, _: DisconnectTipRequest) -> Result<Tip, Cha
             continue;
         }
         for input in tx.inputs.iter().rev() {
-            let coin = spent.pop().ok_or_else(|| {
-                ChainError::Storage("the undo entry has fewer coins than inputs".into())
-            })?;
+            let coin = spent
+                .pop()
+                .ok_or_else(|| ChainError::storage("the undo entry has fewer coins than inputs"))?;
             batch
                 .put::<Coins>(&input.previous_output, &coin)
                 .or_storage()?;
         }
     }
     if !spent.is_empty() {
-        return Err(ChainError::Storage(
-            "the undo entry has more coins than inputs".into(),
+        return Err(ChainError::storage(
+            "the undo entry has more coins than inputs",
         ));
     }
     let parent = TipRecord {
@@ -73,5 +72,5 @@ pub fn disconnect_tip(state: &State, _: DisconnectTipRequest) -> Result<Tip, Cha
     index.pop_active();
     index
         .tip()
-        .ok_or_else(|| ChainError::Storage("the index has no tip".into()))
+        .ok_or_else(|| ChainError::storage("the index has no tip"))
 }
