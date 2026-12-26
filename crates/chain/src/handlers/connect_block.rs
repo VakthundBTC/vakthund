@@ -17,12 +17,11 @@ use bitcoin::{
     Txid,
 };
 use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
-use interfaces::chain::{ChainError, Coin, HeaderEntry, Tip};
+use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
 use store::{Batch, Store};
 
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::handlers::StorageResultExt as _;
-use crate::requests::ConnectBlockRequest;
 use crate::state::State;
 use crate::tables::{Active, ActiveEntry, Blocks, Coins, Meta, MetaKey, TipRecord, Undo};
 
@@ -30,10 +29,7 @@ use crate::tables::{Active, ActiveEntry, Blocks, Coins, Meta, MetaKey, TipRecord
 const PARALLEL_VERIFY_MIN_TXS: usize = 16;
 
 /// `docs/modules/chain/README.md`, "Blocks" (`connect_block`).
-pub fn connect_block(
-    state: &State,
-    ConnectBlockRequest { hash }: ConnectBlockRequest,
-) -> Result<Tip, ChainError> {
+pub fn connect_block(state: &State, hash: BlockHash) -> Result<Tip, ChainError> {
     let block = BlockToConnect::load(state, hash)?;
     let prepared = BlockValidationContext::new(state, &block).validate()?;
     verify_block_scripts(&block, &prepared)?;
@@ -52,8 +48,8 @@ struct BlockToConnect {
 
 impl BlockToConnect {
     fn load(state: &State, hash: BlockHash) -> Result<Self, ChainError> {
-        // Only `connect_block` and `disconnect_tip` mutate the active chain, and they run one at a
-        // time, so the tip and parent MTP read here stay valid until commit.
+        // Only `connect_block` and `disconnect_tip` mutate the active chain, and the caller never
+        // overlaps them, so the tip and parent MTP read here stay valid until commit.
         let (entry, parent_mtp, enforce_bip30) = {
             let index = state.read_index()?;
             let entry = index
@@ -65,13 +61,13 @@ impl BlockToConnect {
             }
             let tip = index
                 .tip()
-                .ok_or_else(|| ChainError::Storage("the index has no tip".into()))?;
+                .ok_or_else(|| ChainError::storage("the index has no tip"))?;
             if entry.header.prev_blockhash != tip.hash {
                 return Err(ChainError::NotSequential);
             }
             let parent_mtp = index
                 .active_entry(tip.height)
-                .ok_or_else(|| ChainError::Storage("the tip has no active entry".into()))?
+                .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
                 .median_time_past;
             let enforce_bip30 = if state.consensus.is_bip30_exception(entry.height, hash) {
                 false
@@ -92,13 +88,9 @@ impl BlockToConnect {
             .store
             .get::<Blocks>(&hash)
             .or_storage()?
-            .ok_or_else(|| {
-                ChainError::Storage("header has_block is true but block is missing".into())
-            })?;
+            .ok_or_else(|| ChainError::storage("header has_block is true but block is missing"))?;
         if block.block_hash() != hash {
-            return Err(ChainError::Storage(
-                "stored block hash does not match key".into(),
-            ));
+            return Err(ChainError::storage("stored block hash does not match key"));
         }
 
         let script_flags = state.consensus.script_flags(entry.height, hash);
@@ -243,9 +235,7 @@ impl<'a> BlockValidationContext<'a> {
     fn validate(mut self) -> Result<PreparedBlock<'a>, ChainError> {
         let transactions = self.block.transactions();
         let Some((coinbase, non_coinbase)) = transactions.split_first() else {
-            return Err(ChainError::Storage(
-                "stored block has no transactions".into(),
-            ));
+            return Err(ChainError::storage("stored block has no transactions"));
         };
 
         self.check_finality(transactions)?;
@@ -374,9 +364,7 @@ impl<'a> BlockValidationContext<'a> {
             let age = height
                 .to_u32()
                 .checked_sub(coin.height.to_u32())
-                .ok_or_else(|| {
-                    ChainError::Storage("spent coin height exceeds candidate height".into())
-                })?;
+                .ok_or_else(|| ChainError::storage("spent coin height exceeds candidate height"))?;
             if coin.is_coinbase && age < COINBASE_MATURITY {
                 return Err(ChainError::consensus(
                     "bad-txns-premature-spend-of-coinbase",
@@ -426,9 +414,7 @@ impl<'a> BlockValidationContext<'a> {
                     let prev_height = BlockHeight::from_u32(coin.height.to_u32().saturating_sub(1));
                     let prev_mtp = index
                         .active_entry(prev_height)
-                        .ok_or_else(|| {
-                            ChainError::Storage("missing active entry for spent coin".into())
-                        })?
+                        .ok_or_else(|| ChainError::storage("missing active entry for spent coin"))?
                         .median_time_past;
                     let lock_seconds = i64::from(time.to_512_second_intervals()) * 512;
                     let min_time = i64::from(prev_mtp.to_u32()) + lock_seconds - 1;
@@ -580,7 +566,7 @@ fn verify_block_scripts(
             match handle.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    if matches!(error, ChainError::Kernel(_)) || first_error.is_none() {
+                    if matches!(error, ChainError::Fatal(_)) || first_error.is_none() {
                         first_error = Some(error);
                     }
                 }
@@ -602,22 +588,22 @@ fn verify_transaction_scripts(
 ) -> Result<(), ChainError> {
     let tx_bytes = encode_to_vec(tx);
     let kernel_tx = bitcoinkernel::Transaction::new(&tx_bytes)
-        .map_err(|error| ChainError::Kernel(error.to_string()))?;
+        .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
 
     // Taproot verification requires every prevout in transaction input order.
     let mut prevouts = Vec::with_capacity(spent_coins.len());
     let mut kernel_outputs = Vec::with_capacity(spent_coins.len());
     for coin in spent_coins {
         let script = bitcoinkernel::ScriptPubkey::new(coin.output.script_pubkey.as_bytes())
-            .map_err(|error| ChainError::Kernel(error.to_string()))?;
+            .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
         let amount = i64::try_from(coin.output.amount.to_sat())
-            .map_err(|error| ChainError::Kernel(error.to_string()))?;
+            .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
         kernel_outputs.push(bitcoinkernel::TxOut::new(&script, amount));
         prevouts.push((script, amount));
     }
 
     let precomputed = bitcoinkernel::PrecomputedTransactionData::new(&kernel_tx, &kernel_outputs)
-        .map_err(|error| ChainError::Kernel(error.to_string()))?;
+        .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
 
     for (input_index, (script, amount)) in prevouts.iter().enumerate() {
         match bitcoinkernel::verify(
@@ -632,7 +618,7 @@ fn verify_transaction_scripts(
             Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
                 return Err(ChainError::consensus("block-script-verify-flag-failed"));
             }
-            Err(error) => return Err(ChainError::Kernel(error.to_string())),
+            Err(error) => return Err(ChainFailure::Kernel(error.to_string()).into()),
         }
     }
     Ok(())

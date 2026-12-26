@@ -9,6 +9,10 @@ use rocksdb::{
     WriteBatch,
 };
 
+/// Files RocksDB keeps open per store. By default it never closes a file, and the blob files of a
+/// synced `chain` store are far more than the usual limit of 1024 open files per process.
+const MAX_OPEN_FILES: i32 = 512;
+
 /// A table and its tuning (`docs/architecture/storage.md`, "Engine").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableSpec {
@@ -65,6 +69,7 @@ impl Store {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.create_missing_column_families(true);
+        options.set_max_open_files(MAX_OPEN_FILES);
         let cache = cache_mib.map(|mib| {
             let bytes = mib.saturating_mul(1024 * 1024);
             Cache::new_lru_cache(usize::try_from(bytes).unwrap_or(usize::MAX))

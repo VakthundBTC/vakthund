@@ -1,5 +1,6 @@
 //! The constants of `docs/modules/chain/README.md`, "Consensus parameters".
 
+use crate::Error;
 use bitcoin::network::Params;
 use bitcoin::{Amount, BlockHash, BlockHeight, Network, TestnetVersion};
 use bitcoinkernel::ScriptVerificationFlags;
@@ -33,8 +34,8 @@ pub struct Consensus {
 }
 
 impl Consensus {
-    /// `None` for testnet3 and signet, which v0.1 does not support.
-    pub fn new(network: Network) -> Option<Self> {
+    /// Fails for testnet3 and signet, which v0.1 does not support.
+    pub fn new(network: Network) -> Result<Self, Error> {
         let consensus = match network {
             Network::Bitcoin => Self {
                 params: Params::MAINNET,
@@ -47,9 +48,12 @@ impl Consensus {
                 Self::test(Params::TESTNET4, BlockHeight::from_u32(1), 210_000)
             }
             Network::Regtest => Self::test(Params::REGTEST, BlockHeight::ZERO, 150),
-            Network::Testnet(_) | Network::Signet => return None,
+            Network::Testnet(_) | Network::Signet => {
+                return Err(Error::UnsupportedNetwork(network));
+            }
         };
-        Some(consensus)
+
+        Ok(consensus)
     }
 
     /// The constants testnet4 and regtest share: CSV from height 1.
