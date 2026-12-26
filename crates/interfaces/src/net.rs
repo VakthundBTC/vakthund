@@ -3,6 +3,8 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::Arc;
 
 use bitcoin::block::Header;
 use bitcoin::{Block, BlockHash};
@@ -22,6 +24,23 @@ impl fmt::Display for PeerId {
 impl fmt::Debug for PeerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PeerId({self})")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid peer id: expected 16 hex digits")]
+pub struct ParsePeerIdError;
+
+impl FromStr for PeerId {
+    type Err = ParsePeerIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.len() != 16 || !s.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ParsePeerIdError);
+        }
+        u64::from_str_radix(s, 16)
+            .map(Self)
+            .map_err(|_| ParsePeerIdError)
     }
 }
 
@@ -133,4 +152,58 @@ pub trait Net: Send + Sync {
 
     /// Closes every connection and waits for them, for a bounded time; `keep_connected` is kept.
     fn stop(&self) -> impl Future<Output = Result<(), NetError>> + Send;
+}
+
+impl<N: Net> Net for Arc<N> {
+    fn get_peers(
+        &self,
+        state: Option<PeerState>,
+        required_features: Option<ServiceFlags>,
+    ) -> impl Future<Output = Result<Vec<Peer>, NetError>> + Send {
+        (**self).get_peers(state, required_features)
+    }
+
+    fn get_peer(&self, id: PeerId) -> impl Future<Output = Result<Option<Peer>, NetError>> + Send {
+        (**self).get_peer(id)
+    }
+
+    fn add_peer(
+        &self,
+        address: SocketAddr,
+    ) -> impl Future<Output = Result<PeerId, NetError>> + Send {
+        (**self).add_peer(address)
+    }
+
+    fn remove_peer(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send {
+        (**self).remove_peer(id)
+    }
+
+    fn connect(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send {
+        (**self).connect(id)
+    }
+
+    fn disconnect(&self, id: PeerId) -> impl Future<Output = Result<(), NetError>> + Send {
+        (**self).disconnect(id)
+    }
+
+    fn get_headers(
+        &self,
+        id: PeerId,
+        locator: Vec<BlockHash>,
+        stop: BlockHash,
+    ) -> impl Future<Output = Result<Vec<Header>, NetError>> + Send {
+        (**self).get_headers(id, locator, stop)
+    }
+
+    fn get_blocks(
+        &self,
+        id: PeerId,
+        hashes: Vec<BlockHash>,
+    ) -> impl Future<Output = Result<Blocks, NetError>> + Send {
+        (**self).get_blocks(id, hashes)
+    }
+
+    fn stop(&self) -> impl Future<Output = Result<(), NetError>> + Send {
+        (**self).stop()
+    }
 }

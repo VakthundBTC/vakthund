@@ -39,6 +39,8 @@ pub struct NetManager<Q> {
     reports: Mutex<mpsc::UnboundedReceiver<Report>>,
     /// Every connection's token is its child.
     stopped: CancellationToken,
+    /// Cancelled after [`STOP_TIMEOUT`] to drop connection tasks stuck in writes.
+    aborted: CancellationToken,
     tracker: TaskTracker,
 }
 
@@ -133,6 +135,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
             reports_tx,
             reports: Mutex::new(reports),
             stopped: CancellationToken::new(),
+            aborted: CancellationToken::new(),
             tracker: TaskTracker::new(),
         })
     }
@@ -166,6 +169,9 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
 
     async fn apply(&self, report: Report) -> Result<(), Error> {
         let Report { peer: id, event } = report;
+        if let Event::Queue(error) = event {
+            return Err(error.into());
+        }
         let mut peers = self.peers.lock().await;
         // Reports of a stopped connection task may still be in the channel; they are dropped while
         // the peer has no connection. If `connect` starts a new task before they are applied, they
@@ -189,7 +195,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
                 entry.state = PeerState::Connected;
             }
             Event::Disconnected(_) => entry.state = PeerState::Known,
-            Event::Queue(error) => return Err(error.into()),
+            Event::Queue(_) => unreachable!("handled before locking peers"),
         }
         Ok(())
     }
@@ -232,6 +238,7 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
             Arc::clone(&self.queue),
             self.reports_tx.clone(),
             self.stopped.child_token(),
+            self.aborted.clone(),
             &self.tracker,
         );
         entry.connection = Some(handle);
@@ -342,13 +349,18 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
         answer.await.unwrap_or(Err(NetError::Disconnected))
     }
 
-    /// `docs/modules/net/README.md`, "Stopping". Waits at most `STOP_TIMEOUT`: a connection
-    /// still writing to a peer that does not read is left behind.
+    /// `docs/modules/net/README.md`, "Stopping". Waits at most `STOP_TIMEOUT` for connections to
+    /// close cleanly, then aborts any connection still blocked in a write so its channels drop.
     async fn stop(&self) -> Result<(), NetError> {
         self.stopped.cancel();
         self.tracker.close();
-        // Not an error: the docs let `net` stop anyway.
-        let _ = time::timeout(STOP_TIMEOUT, self.tracker.wait()).await;
+        if time::timeout(STOP_TIMEOUT, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            self.aborted.cancel();
+            self.tracker.wait().await;
+        }
         Ok(())
     }
 }

@@ -57,7 +57,16 @@ The node is in one of three modes, owned by `block-sync`:
 
 ## Lifecycle
 
-TBD
+Start-up: open `chain`, open `net` with the push side of the `block-sync` announcement queue, and start `chain`
+workers, `net`, and `block-sync` concurrently.
+
+Graceful shutdown (on `SIGINT`, `SIGTERM`, or any module returning a node failure), in reverse dependency order:
+
+1. Stop `block-sync` (`sync_handle.stop()`) and `net` (`net.stop()`) concurrently: `net` closes peer connections
+   within its stop timeout (unblocking any in-flight P2P request while keeping `keep_connected`), and `block-sync`
+   finishes its current step and exits cleanly.
+2. Stop `chain` (`chain_handle.stop()`) and await its workers: each pool processes any request queued before `Stop` and
+   exits cleanly before the store closes. A fatal failure in any `chain` pool fails `Workers::run` immediately.
 
 ## Configuration
 

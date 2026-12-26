@@ -5,7 +5,7 @@ use interfaces::net::NetError;
 use interfaces::queue::QueueError;
 use store::StoreError;
 
-use crate::connection::CONNECT_TIMEOUT;
+use crate::connection::{CONNECT_TIMEOUT, WRITE_TIMEOUT};
 use crate::ping::PONG_TIMEOUT;
 use crate::routing::Command;
 
@@ -27,6 +27,8 @@ pub enum Error {
     Payload { command: Command, reason: String },
     #[error("connection flow did not complete in {:?}", CONNECT_TIMEOUT)]
     ConnectTimeout,
+    #[error("write did not complete in {:?}", WRITE_TIMEOUT)]
+    WriteTimeout,
     #[error("no pong for {:?}", PONG_TIMEOUT)]
     PongTimeout,
     /// A node failure: the node must stop.

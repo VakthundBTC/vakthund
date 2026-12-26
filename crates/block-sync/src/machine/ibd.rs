@@ -289,10 +289,10 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     /// Downloads and connects the candidate's blocks, one batch per call.
     ///
     /// A tip that is neither the base nor one of the candidate's headers is on a fork the candidate
-    /// leaves: it is disconnected until it is one of them. Then up to `blocks_per_request` missing
-    /// blocks after the tip are requested and stored, and the stored blocks after the tip, up to
-    /// the next missing one, are connected in order. `ModeChange` to standard mode once the
-    /// candidate's last block is connected.
+    /// leaves: it is disconnected until it is one of them. Then up to `blocks_per_request` blocks
+    /// after the tip are inspected: any missing ones are requested and stored, and the batch is
+    /// connected in order. `ModeChange` to standard mode once the candidate's last block is
+    /// connected.
     ///
     /// Assumes the base is on the active chain and that every candidate header is stored.
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
@@ -306,19 +306,16 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             tip = self.ctx.chain.disconnect_tip().await?;
         };
 
-        // Form batch: go through the candidate headers and check which we should download.
-        // Collect up to `blocks_per_request`. `end` indicates where we stopped.
-
-        let mut end = begin;
-
+        // Process at most `blocks_per_request` blocks per step (stored or missing) so the loop
+        // regains control between batches.
         let batch_size = min(
             self.ctx.config.blocks_per_request,
             self.candidate.headers.len() - begin,
         );
+        let end = begin + batch_size;
 
         let mut batch = Vec::with_capacity(batch_size);
-
-        while let Some(&hash) = self.candidate.headers.get(end) {
+        for &hash in &self.candidate.headers[begin..end] {
             let entry = self
                 .ctx
                 .chain
@@ -327,13 +324,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
                 .ok_or(ChainError::UnknownHeader)?;
 
             if !entry.has_block {
-                if batch.len() >= batch_size {
-                    break; // Can not download more, stop iterating
-                }
                 batch.push(hash);
             }
-
-            end += 1;
         }
 
         if !batch.is_empty() {

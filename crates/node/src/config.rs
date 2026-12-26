@@ -8,6 +8,7 @@ use bitcoin::{Network, TestnetVersion};
 use block_sync::BlockSyncConfig;
 use chain::ChainConfig;
 use net::NetConfig;
+use rpc::RpcConfig;
 use serde::de::{Error as _, Unexpected};
 use serde::{Deserialize, Deserializer};
 
@@ -24,6 +25,8 @@ pub struct Config {
     pub chain: ChainConfig,
     #[serde(default, rename = "block-sync")]
     pub block_sync: BlockSyncConfig,
+    #[serde(default)]
+    pub rpc: RpcConfig,
 }
 
 #[derive(Debug, thiserror::Error)]

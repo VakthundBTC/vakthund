@@ -22,11 +22,13 @@ pub enum OrdinaryRequest {
     Block(Request<BlockRequest, Option<Block>>),
     Tip(Request<TipRequest, Tip>),
     Coin(Request<CoinRequest, Option<Coin>>),
+    Stop,
 }
 
 pub enum CriticalRequest {
     ConnectBlock(Request<ConnectBlockRequest, Tip>),
     DisconnectTip(Request<DisconnectTipRequest, Tip>),
+    Stop,
 }
 
 pub struct StoreHeadersRequest {

@@ -19,7 +19,8 @@ pub struct Workers {
 }
 
 impl Workers {
-    /// Runs until every [`crate::ChainHandle`] is dropped, or a handler fails.
+    /// Runs until every pool receives `Stop`, every [`crate::ChainHandle`] is dropped, or any pool
+    /// fails (in which case `run` fails immediately).
     pub async fn run(self) -> Result<(), Error> {
         let Self {
             state,
@@ -27,8 +28,18 @@ impl Workers {
             critical,
         } = self;
         tokio::try_join!(
-            serve(Arc::clone(&state), ordinary, handle_ordinary),
-            serve(state, critical, handle_critical),
+            serve(
+                Arc::clone(&state),
+                ordinary,
+                |request| matches!(request, OrdinaryRequest::Stop),
+                handle_ordinary,
+            ),
+            serve(
+                state,
+                critical,
+                |request| matches!(request, CriticalRequest::Stop),
+                handle_critical,
+            ),
         )?;
         Ok(())
     }
@@ -38,9 +49,13 @@ impl Workers {
 async fn serve<R: Send + 'static>(
     state: Arc<State>,
     mut requests: UnboundedReceiver<R>,
+    is_stop: fn(&R) -> bool,
     handle: fn(&State, R) -> Result<(), ChainError>,
 ) -> Result<(), Error> {
     while let Some(request) = requests.recv().await {
+        if is_stop(&request) {
+            return Ok(());
+        }
         let state = Arc::clone(&state);
         task::spawn_blocking(move || handle(&state, request)).await??;
     }
@@ -68,6 +83,7 @@ fn handle_ordinary(state: &State, request: OrdinaryRequest) -> Result<(), ChainE
         OrdinaryRequest::Coin(Request { call, reply }) => {
             finish(reply, handlers::coin(state, call))
         }
+        OrdinaryRequest::Stop => unreachable!("stop is handled by serve"),
     }
 }
 
@@ -79,6 +95,7 @@ fn handle_critical(state: &State, request: CriticalRequest) -> Result<(), ChainE
         CriticalRequest::DisconnectTip(Request { call, reply }) => {
             finish(reply, handlers::disconnect_tip(state, call))
         }
+        CriticalRequest::Stop => unreachable!("stop is handled by serve"),
     }
 }
 

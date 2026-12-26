@@ -4,6 +4,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bitcoin::BlockHash;
+use interfaces::block_sync::{SyncMode, SyncStatus};
 use interfaces::chain::Chain;
 use interfaces::net::Net;
 use interfaces::queue::RoutedMessage;
@@ -145,6 +146,23 @@ impl<N: Net, C: Chain> Machine<N, C> {
             Self::Ibd(machine) => machine.into_context(),
             Self::Standard(machine) => machine.into_context(),
             Self::Reorg(machine) => machine.into_context(),
+        }
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        match self {
+            Self::Ibd(machine) => SyncStatus {
+                mode: SyncMode::Ibd,
+                state: machine.state().into(),
+            },
+            Self::Standard(machine) => SyncStatus {
+                mode: SyncMode::Standard,
+                state: machine.state().into(),
+            },
+            Self::Reorg(machine) => SyncStatus {
+                mode: SyncMode::Reorg,
+                state: machine.state().into(),
+            },
         }
     }
 }
