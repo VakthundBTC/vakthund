@@ -3,7 +3,7 @@ use interfaces::chain::{ChainError, Coin, HeaderEntry, Tip};
 
 use crate::handlers::StorageResultExt as _;
 use crate::state::State;
-use crate::tables::{Blocks, Coins};
+use crate::tables::{Blocks, Coins, Undo};
 
 pub fn header(state: &State, hash: BlockHash) -> Result<Option<HeaderEntry>, ChainError> {
     let index = state.read_index()?;
@@ -16,7 +16,11 @@ pub fn header_at(state: &State, height: BlockHeight) -> Result<Option<HeaderEntr
 }
 
 pub fn block(state: &State, hash: BlockHash) -> Result<Option<Block>, ChainError> {
-    state.store.get::<Blocks>(&hash).or_storage()
+    state.store.get::<Blocks>(&hash).or_storage_err()
+}
+
+pub fn undo(state: &State, hash: BlockHash) -> Result<Option<Vec<Coin>>, ChainError> {
+    state.store.get::<Undo>(&hash).or_storage_err()
 }
 
 pub fn tip(state: &State) -> Result<Tip, ChainError> {
@@ -27,5 +31,5 @@ pub fn tip(state: &State) -> Result<Tip, ChainError> {
 }
 
 pub fn coin(state: &State, outpoint: OutPoint) -> Result<Option<Coin>, ChainError> {
-    state.store.get::<Coins>(&outpoint).or_storage()
+    state.store.get::<Coins>(&outpoint).or_storage_err()
 }

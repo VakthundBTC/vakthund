@@ -45,9 +45,9 @@ pub fn store_headers(
         if !new_entries.is_empty() {
             let mut batch = state.store.batch();
             for (hash, entry) in &new_entries {
-                batch.put::<Headers>(hash, entry).or_storage()?;
+                batch.put::<Headers>(hash, entry).or_storage_err()?;
             }
-            batch.write().or_storage()?;
+            batch.write().or_storage_err()?;
             for (hash, entry) in new_entries {
                 index.insert_header(hash, entry);
             }

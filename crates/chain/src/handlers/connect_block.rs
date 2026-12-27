@@ -87,7 +87,7 @@ impl BlockToConnect {
         let block = state
             .store
             .get::<Blocks>(&hash)
-            .or_storage()?
+            .or_storage_err()?
             .ok_or_else(|| ChainError::storage("header has_block is true but block is missing"))?;
         if block.block_hash() != hash {
             return Err(ChainError::storage("stored block hash does not match key"));
@@ -137,7 +137,7 @@ impl<'a> CoinsView<'a> {
         match self.changes.get(outpoint) {
             Some(CoinChange::Created(coin)) => Ok(Some(coin.clone())),
             Some(CoinChange::Spent) => Ok(None),
-            None => self.store.get::<Coins>(outpoint).or_storage(),
+            None => self.store.get::<Coins>(outpoint).or_storage_err(),
         }
     }
 
@@ -178,8 +178,8 @@ impl<'a> CoinsView<'a> {
     fn write_to(&self, batch: &mut Batch<'_>) -> Result<(), ChainError> {
         for (outpoint, change) in &self.changes {
             match change {
-                CoinChange::Created(coin) => batch.put::<Coins>(outpoint, coin).or_storage()?,
-                CoinChange::Spent => batch.delete::<Coins>(outpoint).or_storage()?,
+                CoinChange::Created(coin) => batch.put::<Coins>(outpoint, coin).or_storage_err()?,
+                CoinChange::Spent => batch.delete::<Coins>(outpoint).or_storage_err()?,
             }
         }
         Ok(())
@@ -303,7 +303,7 @@ impl<'a> BlockValidationContext<'a> {
                     .state
                     .store
                     .get::<Coins>(&OutPoint { txid, vout })
-                    .or_storage()?
+                    .or_storage_err()?
                     .is_some();
                 if exists {
                     return Err(ChainError::consensus("bad-txns-BIP30"));
@@ -635,7 +635,7 @@ fn commit_block(
     prepared.coins.write_to(&mut batch)?;
     batch
         .put::<Undo>(&block.hash, &prepared.undo)
-        .or_storage()?;
+        .or_storage_err()?;
 
     // Held across the write, so no other call sees the store and the index disagree.
     let mut index = state.write_index()?;
@@ -646,7 +646,7 @@ fn commit_block(
     };
     batch
         .put::<Active>(&block.height(), &active_entry)
-        .or_storage()?;
+        .or_storage_err()?;
     batch
         .put::<Meta>(
             &MetaKey::Tip,
@@ -655,8 +655,8 @@ fn commit_block(
                 height: block.height(),
             },
         )
-        .or_storage()?;
-    batch.write().or_storage()?;
+        .or_storage_err()?;
+    batch.write().or_storage_err()?;
     index.push_active(active_entry);
 
     Ok(Tip {
