@@ -628,7 +628,6 @@ fn commit_block(
     };
     batch.put::<Meta>(&MetaKey::Tip, &tip).or_storage_err()?;
 
-    // Held across the write, so no other call sees the store and the index disagree.
     state.with_index_mut(|index| {
         let active_entry = ActiveEntry {
             hash: block.hash,

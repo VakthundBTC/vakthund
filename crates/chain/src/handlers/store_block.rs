@@ -8,7 +8,7 @@ use bitcoin::{Amount, Block, BlockHeight, OutPoint, Transaction, Weight};
 use interfaces::chain::ChainError;
 
 use crate::consensus::Consensus;
-use crate::handlers::{StorageResultExt, read};
+use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
 use crate::tables::{Blocks, Headers};
 
