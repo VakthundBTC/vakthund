@@ -64,11 +64,11 @@ pub fn disconnect_tip(state: &State) -> Result<Tip, ChainError> {
     batch.delete::<Active>(&tip.height).or_storage_err()?;
     batch.put::<Meta>(&MetaKey::Tip, &parent).or_storage_err()?;
 
-    // Held across the write, so no other call sees the store and the index disagree.
-    let mut index = state.write_index()?;
-    batch.write().or_storage_err()?;
-    index.pop_active();
-    index
-        .tip()
-        .ok_or_else(|| ChainError::storage("the index has no tip"))
+    state.with_index_mut(|index| {
+        batch.write().or_storage_err()?;
+        index.pop_active();
+        index
+            .tip()
+            .ok_or_else(|| ChainError::storage("the index has no tip"))
+    })
 }

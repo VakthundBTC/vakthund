@@ -21,9 +21,9 @@ use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
 use store::{Batch, Store};
 
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
-use crate::handlers::StorageResultExt as _;
+use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
-use crate::tables::{Active, ActiveEntry, Blocks, Coins, Meta, MetaKey, TipRecord, Undo};
+use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
 
 /// Minimum number of non-coinbase transactions before spawning worker threads for script checks.
 const PARALLEL_VERIFY_MIN_TXS: usize = 16;
@@ -50,8 +50,7 @@ impl BlockToConnect {
     fn load(state: &State, hash: BlockHash) -> Result<Self, ChainError> {
         // Only `connect_block` and `disconnect_tip` mutate the active chain, and the caller never
         // overlaps them, so the tip and parent MTP read here stay valid until commit.
-        let (entry, parent_mtp, enforce_bip30) = {
-            let index = state.read_index()?;
+        let (entry, parent_mtp, enforce_bip30) = state.with_index(|index| {
             let entry = index
                 .header(&hash)
                 .cloned()
@@ -81,14 +80,12 @@ impl BlockToConnect {
                     index.is_active(bip34_hash, state.consensus.params.bip34_height)
                 })
             };
-            (entry, parent_mtp, enforce_bip30)
-        };
+            Ok((entry, parent_mtp, enforce_bip30))
+        })?;
 
-        let block = state
-            .store
-            .get::<Blocks>(&hash)
-            .or_storage_err()?
+        let block = read::block(state, hash)?
             .ok_or_else(|| ChainError::storage("header has_block is true but block is missing"))?;
+
         if block.block_hash() != hash {
             return Err(ChainError::storage("stored block hash does not match key"));
         }
@@ -299,12 +296,7 @@ impl<'a> BlockValidationContext<'a> {
     fn check_bip30(&self, transactions: &[Transaction], txids: &[Txid]) -> Result<(), ChainError> {
         for (tx, &txid) in transactions.iter().zip(txids) {
             for (vout, _) in (0u32..).zip(&tx.outputs) {
-                let exists = self
-                    .state
-                    .store
-                    .get::<Coins>(&OutPoint { txid, vout })
-                    .or_storage_err()?
-                    .is_some();
+                let exists = read::coin(self.state, OutPoint { txid, vout })?.is_some();
                 if exists {
                     return Err(ChainError::consensus("bad-txns-BIP30"));
                 }
@@ -390,7 +382,6 @@ impl<'a> BlockValidationContext<'a> {
         if height < self.state.consensus.csv_height || tx.version < Version::TWO {
             return Ok(());
         }
-        let mut index_guard = None;
         for (input, coin) in tx.inputs.iter().zip(spent_coins) {
             let Some(lock) = input.sequence.to_relative_lock_time() else {
                 continue;
@@ -405,15 +396,10 @@ impl<'a> BlockValidationContext<'a> {
                     }
                 }
                 relative::LockTime::Time(time) => {
-                    let index = match &index_guard {
-                        Some(guard) => guard,
-                        None => index_guard.insert(self.state.read_index()?),
-                    };
                     // For a same-block coin (`coin.height == height`), `height - 1` is the tip,
                     // whose active entry holds `parent_mtp`.
                     let prev_height = BlockHeight::from_u32(coin.height.to_u32().saturating_sub(1));
-                    let prev_mtp = index
-                        .active_entry(prev_height)
+                    let prev_mtp = read::active_entry(self.state, prev_height)?
                         .ok_or_else(|| ChainError::storage("missing active entry for spent coin"))?
                         .median_time_past;
                     let lock_seconds = i64::from(time.to_512_second_intervals()) * 512;
@@ -637,27 +623,26 @@ fn commit_block(
         .put::<Undo>(&block.hash, &prepared.undo)
         .or_storage_err()?;
 
-    // Held across the write, so no other call sees the store and the index disagree.
-    let mut index = state.write_index()?;
-    let active_entry = ActiveEntry {
+    let tip = TipRecord {
         hash: block.hash,
-        time: block.entry.header.time,
-        median_time_past: index.next_median_time_past(block.entry.header.time),
+        height: block.height(),
     };
-    batch
-        .put::<Active>(&block.height(), &active_entry)
-        .or_storage_err()?;
-    batch
-        .put::<Meta>(
-            &MetaKey::Tip,
-            &TipRecord {
-                hash: block.hash,
-                height: block.height(),
-            },
-        )
-        .or_storage_err()?;
-    batch.write().or_storage_err()?;
-    index.push_active(active_entry);
+    batch.put::<Meta>(&MetaKey::Tip, &tip).or_storage_err()?;
+
+    // Held across the write, so no other call sees the store and the index disagree.
+    state.with_index_mut(|index| {
+        let active_entry = ActiveEntry {
+            hash: block.hash,
+            time: block.entry.header.time,
+            median_time_past: index.next_median_time_past(block.entry.header.time),
+        };
+        batch
+            .put::<Active>(&block.height(), &active_entry)
+            .or_storage_err()?;
+        batch.write().or_storage_err()?;
+        index.push_active(active_entry);
+        Ok(())
+    })?;
 
     Ok(Tip {
         hash: block.hash,

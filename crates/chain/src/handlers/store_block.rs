@@ -8,7 +8,7 @@ use bitcoin::{Amount, Block, BlockHeight, OutPoint, Transaction, Weight};
 use interfaces::chain::ChainError;
 
 use crate::consensus::Consensus;
-use crate::handlers::StorageResultExt;
+use crate::handlers::{StorageResultExt, read};
 use crate::state::State;
 use crate::tables::{Blocks, Headers};
 
@@ -17,37 +17,34 @@ use crate::tables::{Blocks, Headers};
 pub fn store_block(state: &State, block: &Block) -> Result<(), ChainError> {
     let hash = block.block_hash();
 
-    // Not held during the checks, so they do not block the other calls.
-    let height = state
-        .read_index()?
-        .header(&hash)
+    // Not locked during the checks, so they do not block the other calls.
+    let height = read::header(state, hash)?
         .ok_or(ChainError::UnknownHeader)?
         .height;
 
     check_block(&state.consensus, block, height)?;
 
-    // Held across the write, so no other call sees the store and the index disagree.
-    let mut index = state.write_index()?;
+    state.with_index_mut(|index| {
+        let mut entry = index
+            .header(&hash)
+            .cloned()
+            .ok_or(ChainError::UnknownHeader)?;
 
-    let mut entry = index
-        .header(&hash)
-        .cloned()
-        .ok_or(ChainError::UnknownHeader)?;
+        if entry.has_block {
+            return Ok(());
+        }
 
-    if entry.has_block {
-        return Ok(());
-    }
+        entry.has_block = true;
 
-    entry.has_block = true;
+        let mut batch = state.store.batch();
+        batch.put::<Blocks>(&hash, block).or_storage_err()?;
+        batch.put::<Headers>(&hash, &entry).or_storage_err()?;
+        batch.write().or_storage_err()?;
 
-    let mut batch = state.store.batch();
-    batch.put::<Blocks>(&hash, block).or_storage_err()?;
-    batch.put::<Headers>(&hash, &entry).or_storage_err()?;
-    batch.write().or_storage_err()?;
+        index.insert_header(hash, entry);
 
-    index.insert_header(hash, entry);
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Block structure, `CheckTransaction`, Merkle root and witness commitment checks
