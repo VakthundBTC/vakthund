@@ -26,11 +26,7 @@ pub fn active_entry(state: &State, height: BlockHeight) -> Result<Option<ActiveE
 }
 
 pub fn tip(state: &State) -> Result<Tip, ChainError> {
-    state.with_index(|index| {
-        index
-            .tip()
-            .ok_or_else(|| ChainError::storage("the index has no tip"))
-    })
+    state.with_index(|index| index.tip())
 }
 
 pub fn coin(state: &State, outpoint: OutPoint) -> Result<Option<Coin>, ChainError> {

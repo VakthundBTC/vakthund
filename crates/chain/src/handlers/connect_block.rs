@@ -58,9 +58,8 @@ impl BlockToConnect {
             if !entry.has_block {
                 return Err(ChainError::NoBlock);
             }
-            let tip = index
-                .tip()
-                .ok_or_else(|| ChainError::storage("the index has no tip"))?;
+            let tip = index.tip()?;
+
             if entry.header.prev_blockhash != tip.hash {
                 return Err(ChainError::NotSequential);
             }

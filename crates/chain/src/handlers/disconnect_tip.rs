@@ -67,8 +67,6 @@ pub fn disconnect_tip(state: &State) -> Result<Tip, ChainError> {
     state.with_index_mut(|index| {
         batch.write().or_storage_err()?;
         index.pop_active();
-        index
-            .tip()
-            .ok_or_else(|| ChainError::storage("the index has no tip"))
+        index.tip()
     })
 }
