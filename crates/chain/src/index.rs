@@ -80,7 +80,7 @@ impl Index {
         self.header(&self.active.get(position)?.hash)
     }
 
-    /// `None` only if the store is inconsistent: the genesis and its header are always there.
+    /// `Err` only if the store is inconsistent: the genesis and its header are always there.
     pub fn tip(&self) -> Result<Tip, ChainError> {
         let active = self
             .active
