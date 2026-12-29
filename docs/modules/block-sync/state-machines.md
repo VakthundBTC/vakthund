@@ -90,8 +90,8 @@ are mostly stale and handled quickly, since their headers are stored or have no 
 
 ### Invalid blocks
 
-`block-sync` keeps a set of the blocks found invalid by consensus: `store_block` or `connect_block` rejected
-`{consensus}`. A candidate chain that contains one of them is dropped. The set is in memory and is lost on a
+`block-sync` keeps a set of the blocks found invalid by consensus when connecting them (`connect_block` rejected
+`{consensus}`). A candidate chain that contains one of them is dropped. The set is in memory and is lost on a
 restart: after a restart an invalid chain may be downloaded once more, and is found invalid again.
 
 ### Constants
@@ -172,10 +172,10 @@ The machine keeps, in every state:
 | candidate | the header chain IBD syncs to: its base, a block of the active chain, and the stored headers after it in order. Kept when the sync peer changes. |
 | sync peer | the peer chosen in ChoosePeer                                                                                                                    |
 
-A peer has a permanent failure when it sent invalid headers (`store_headers` rejected or `not_connected`), a mutated
-block (`store_block` rejected `{mutated}`) or a block invalid by consensus. Every other failure is temporary: its
-requests [failed](#failed-requests), or its chain has no more work than `minimum_chain_work`. The IBD machine never
-chooses a peer with a permanent failure again.
+A peer has a permanent failure when it sent invalid headers (`store_headers` rejected or `not_connected`), an invalid
+block (`store_block` rejected) or a block invalid by consensus (`connect_block` rejected). Every other failure is
+temporary: its requests [failed](#failed-requests), or its chain has no more work than `minimum_chain_work`. The IBD
+machine never chooses a peer with a permanent failure again.
 
 ### ChoosePeer
 
@@ -205,7 +205,7 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 | Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
-| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. A mutated block: a permanent failure, `SyncPeerFailed`. A block invalid by consensus (`store_block` or `connect_block`): it is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                                                                |
+| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. `store_block` rejected: a permanent failure, `SyncPeerFailed` (the block hash is not added to `invalid_blocks`). `connect_block` rejected by consensus: the block is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`. |
 
 ---
 
@@ -281,7 +281,7 @@ When the headers are complete (the announced headers in Idle, or the last answer
 | Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                                                      |
 |-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                                                           |
-| Emits       | `MoreBlocks` when blocks remain. `ModeChange` to reorg mode, with the LCA and the candidate's blocks after it, when every block is stored. `CandidateDropped` for a mutated block; for a block invalid by consensus, which is added to the [invalid blocks](#invalid-blocks); and when the request failed. |
+| Emits       | `MoreBlocks` when blocks remain. `ModeChange` to reorg mode, with the LCA and the candidate's blocks after it, when every block is stored. `CandidateDropped` when `store_block` rejects a block (without adding it to `invalid_blocks`) or when the request failed. |
 
 ---
 

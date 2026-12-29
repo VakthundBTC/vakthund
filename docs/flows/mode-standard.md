@@ -140,7 +140,7 @@ sequenceDiagram
         N -->> BS: blocks
         Note over BS: timeout or notfound — request again.<br/>Failed sync_peer_attempts times —<br/>drop the download, wait for the next announcement
         BS ->> C: chain.store_block(block), for each block
-        C -->> BS: stored, or rejected {mutated | consensus, reason}
+        C -->> BS: stored, or rejected {reason}
     end
     Note over BS: every block stored — reorg mode
 

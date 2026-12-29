@@ -12,6 +12,7 @@ rust-version = "1.95"
 # pinned to one revision.
 bitcoin = { git = "https://github.com/rust-bitcoin/rust-bitcoin", rev = "677e92323b0a6b0abe069c570c2812bc3bd8737b" }
 bitcoin-p2p-messages = { git = "https://github.com/rust-bitcoin/rust-bitcoin", rev = "677e92323b0a6b0abe069c570c2812bc3bd8737b" }
+bitcoinkernel = "0.3.2"
 rand = "0.10.3"
 rocksdb = "0.25.0"
 serde = { version = "1.0.229", features = ["derive"] }
