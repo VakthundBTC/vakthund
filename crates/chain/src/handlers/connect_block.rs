@@ -19,7 +19,7 @@ use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
 use rayon::prelude::*;
 use store::{Batch, Store};
 
-use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, Consensus, MAX_SCRIPT_SIZE};
+use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
 use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
