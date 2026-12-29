@@ -17,7 +17,7 @@ use bitcoin::{
 use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
 use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
 use rayon::prelude::*;
-use store::{Batch, Store};
+use store::Batch;
 
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::handlers::{StorageResultExt as _, read};
@@ -26,6 +26,8 @@ use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
 
 /// The script checks of a large transaction are split into tasks of at least this many inputs.
 const MIN_INPUTS_PER_TASK: usize = 16;
+/// The coins of a block are read in tasks of at least this many.
+const MIN_COINS_PER_TASK: usize = 32;
 
 /// `docs/modules/chain/README.md`, "Blocks" (`connect_block`).
 pub fn connect_block(state: &State, hash: BlockHash) -> Result<Tip, ChainError> {
@@ -113,29 +115,48 @@ fn enforce_bip30(state: &State, height: BlockHeight, hash: BlockHash) -> Result<
 
 enum CoinChange {
     Created(Coin),
-    /// Masks a persistent coin in RocksDB until commit.
+    /// Masks a stored coin until commit.
     Spent,
 }
 
-/// In-memory diff over the persistent `coins` table during block validation.
-struct CoinsView<'a> {
-    store: &'a Store,
+/// The coins a block can spend during its validation, and its changes to the `coins` table.
+struct CoinsView {
+    /// The coins of the block's inputs that were in the store before the block.
+    stored: HashMap<OutPoint, Coin>,
     changes: HashMap<OutPoint, CoinChange>,
 }
 
-impl<'a> CoinsView<'a> {
-    fn new(store: &'a Store) -> Self {
-        Self {
-            store,
+impl CoinsView {
+    /// Reads the coins of all inputs on rayon's global thread pool. The store does not change until
+    /// the block is committed, so reading them before the checks gives the same coins. A coin that
+    /// is not stored is left out: the block creates it, or it is missing or already spent.
+    fn load(state: &State, transactions: &[Transaction]) -> Result<Self, ChainError> {
+        let outpoints: Vec<OutPoint> = transactions
+            .iter()
+            .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
+            .collect();
+
+        let stored = outpoints
+            .par_iter()
+            .with_min_len(MIN_COINS_PER_TASK)
+            .filter_map(|&outpoint| match read::coin(state, outpoint) {
+                Ok(coin) => coin.map(|coin| Ok((outpoint, coin))),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(Self {
+            stored,
             changes: HashMap::new(),
-        }
+        })
     }
 
-    fn get(&self, outpoint: &OutPoint) -> Result<Option<Coin>, ChainError> {
+    /// The changes of this block win over the stored coins.
+    fn get(&self, outpoint: &OutPoint) -> Option<&Coin> {
         match self.changes.get(outpoint) {
-            Some(CoinChange::Created(coin)) => Ok(Some(coin.clone())),
-            Some(CoinChange::Spent) => Ok(None),
-            None => self.store.get::<Coins>(outpoint).or_storage_err(),
+            Some(CoinChange::Created(coin)) => Some(coin),
+            Some(CoinChange::Spent) => None,
+            None => self.stored.get(outpoint),
         }
     }
 
@@ -191,8 +212,8 @@ struct ScriptJob {
     spent_coins: Range<usize>,
 }
 
-struct PreparedBlock<'a> {
-    coins: CoinsView<'a>,
+struct PreparedBlock {
+    coins: CoinsView,
     undo: Vec<Coin>,
     script_jobs: Vec<ScriptJob>,
 }
@@ -202,7 +223,7 @@ struct PreparedBlock<'a> {
 struct BlockValidationContext<'a> {
     state: &'a State,
     block: &'a BlockToConnect,
-    coins: CoinsView<'a>,
+    coins: CoinsView,
     undo: Vec<Coin>,
     script_jobs: Vec<ScriptJob>,
     total_sigop_cost: usize,
@@ -220,14 +241,14 @@ impl<'a> BlockValidationContext<'a> {
             )));
         }
 
-        let non_coinbase_len = block.transactions().len().saturating_sub(1);
+        let non_coinbase = block.transactions().get(1..).unwrap_or_default();
 
         Ok(Self {
             state,
             block,
-            coins: CoinsView::new(&state.store),
+            coins: CoinsView::load(state, non_coinbase)?,
             undo: Vec::new(),
-            script_jobs: Vec::with_capacity(non_coinbase_len),
+            script_jobs: Vec::with_capacity(non_coinbase.len()),
             total_sigop_cost: 0,
             total_fees: Amount::ZERO,
             count_p2sh_and_witness: has_p2sh && has_witness,
@@ -236,7 +257,7 @@ impl<'a> BlockValidationContext<'a> {
 
     /// Runs contextual and UTXO checks in Bitcoin Core's order (`ContextualCheckBlock`, then
     /// `ConnectBlock` up to script verification).
-    fn validate(mut self) -> Result<PreparedBlock<'a>, ChainError> {
+    fn validate(mut self) -> Result<PreparedBlock, ChainError> {
         let transactions = self.block.transactions();
         let Some((coinbase, non_coinbase)) = transactions.split_first() else {
             return Err(ChainError::storage("stored block has no transactions"));
@@ -344,16 +365,16 @@ impl<'a> BlockValidationContext<'a> {
         Ok(())
     }
 
-    /// Resolves every input from the block overlay or persistent `coins`. Duplicate inputs within
-    /// a transaction were already rejected by `store_block`.
+    /// The coins the inputs spend: from earlier blocks or earlier transactions of this block.
+    /// Duplicate inputs within a transaction were already rejected by `store_block`.
     fn resolve_inputs(&self, tx: &Transaction) -> Result<Vec<Coin>, ChainError> {
         let mut spent_coins = Vec::with_capacity(tx.inputs.len());
         for input in &tx.inputs {
             let coin = self
                 .coins
-                .get(&input.previous_output)?
+                .get(&input.previous_output)
                 .ok_or_else(|| ChainError::consensus("bad-txns-inputs-missingorspent"))?;
-            spent_coins.push(coin);
+            spent_coins.push(coin.clone());
         }
         Ok(spent_coins)
     }
@@ -533,7 +554,7 @@ fn is_final_tx(tx: &Transaction, height: BlockHeight, lock_time_cutoff: u32) -> 
 /// thread pool. Stops at the first failure.
 fn verify_block_scripts(
     block: &BlockToConnect,
-    prepared: &PreparedBlock<'_>,
+    prepared: &PreparedBlock,
 ) -> Result<(), ChainError> {
     let transactions = block.transactions();
     let undo = &prepared.undo;
@@ -601,7 +622,7 @@ fn verify_transaction_scripts(
 fn commit_block(
     state: &State,
     block: &BlockToConnect,
-    prepared: &PreparedBlock<'_>,
+    prepared: &PreparedBlock,
 ) -> Result<Tip, ChainError> {
     let mut batch = state.store.batch();
     prepared.coins.write_to(&mut batch)?;
