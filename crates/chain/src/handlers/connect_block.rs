@@ -4,8 +4,6 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 
 use bitcoin::constants::MAX_BLOCK_SIGOPS_COST;
 use bitcoin::encoding::encode_to_vec;
@@ -18,6 +16,7 @@ use bitcoin::{
 };
 use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
 use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
+use rayon::prelude::*;
 use store::{Batch, Store};
 
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, Consensus, MAX_SCRIPT_SIZE};
@@ -25,8 +24,8 @@ use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
 use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
 
-/// Minimum number of non-coinbase transactions before spawning worker threads for script checks.
-const PARALLEL_VERIFY_MIN_TXS: usize = 16;
+/// The script checks of a large transaction are split into tasks of at least this many inputs.
+const MIN_INPUTS_PER_TASK: usize = 16;
 
 /// `docs/modules/chain/README.md`, "Blocks" (`connect_block`).
 pub fn connect_block(state: &State, hash: BlockHash) -> Result<Tip, ChainError> {
@@ -536,81 +535,21 @@ fn is_final_tx(tx: &Transaction, height: BlockHeight, lock_time_cutoff: u32) -> 
     }
 }
 
-/// Verifies scripts of every non-coinbase transaction via `bitcoinkernel`, using scoped worker
-/// threads for larger blocks.
+/// Verifies the scripts of every non-coinbase transaction via `bitcoinkernel` on rayon's global
+/// thread pool. Stops at the first failure.
 fn verify_block_scripts(
     block: &BlockToConnect,
     prepared: &PreparedBlock<'_>,
 ) -> Result<(), ChainError> {
     let transactions = block.transactions();
-    let jobs = &prepared.script_jobs;
-    let flags = block.script_flags;
+    let undo = &prepared.undo;
 
-    // Leave one core free for Tokio I/O and RocksDB background work.
-    let workers = thread::available_parallelism()
-        .map_or(1, |count| count.get().saturating_sub(1).max(1))
-        .min(jobs.len());
-
-    if workers <= 1 || jobs.len() < PARALLEL_VERIFY_MIN_TXS {
-        for job in jobs {
-            verify_transaction_scripts(
-                &transactions[job.tx_index],
-                &prepared.undo[job.spent_coins.clone()],
-                flags,
-            )?;
-        }
-
-        return Ok(());
-    }
-
-    let next = AtomicUsize::new(0);
-    // Every worker is joined before commit; this flag only avoids unnecessary work after a failure.
-    let failed = AtomicBool::new(false);
-    let run_worker = || -> Result<(), ChainError> {
-        loop {
-            if failed.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(job) = jobs.get(index) else {
-                return Ok(());
-            };
-
-            let result = verify_transaction_scripts(
-                &transactions[job.tx_index],
-                &prepared.undo[job.spent_coins.clone()],
-                flags,
-            );
-
-            if let Err(error) = result {
-                failed.store(true, Ordering::Relaxed);
-                return Err(error);
-            }
-        }
-    };
-
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 0..(workers - 1) {
-            handles.push(scope.spawn(run_worker));
-        }
-        let mut first_error = run_worker().err();
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    if matches!(error, ChainError::Fatal(_)) || first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    prepared.script_jobs.par_iter().try_for_each(|job| {
+        verify_transaction_scripts(
+            &transactions[job.tx_index],
+            &undo[job.spent_coins.clone()],
+            block.script_flags,
+        )
     })
 }
 
@@ -630,8 +569,10 @@ fn verify_transaction_scripts(
     for coin in spent_coins {
         let script = bitcoinkernel::ScriptPubkey::new(coin.output.script_pubkey.as_bytes())
             .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
+
         let amount = i64::try_from(coin.output.amount.to_sat())
             .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
+
         kernel_outputs.push(bitcoinkernel::TxOut::new(&script, amount));
         prevouts.push((script, amount));
     }
@@ -639,23 +580,26 @@ fn verify_transaction_scripts(
     let precomputed = bitcoinkernel::PrecomputedTransactionData::new(&kernel_tx, &kernel_outputs)
         .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
 
-    for (input_index, (script, amount)) in prevouts.iter().enumerate() {
-        match bitcoinkernel::verify(
-            script,
-            Some(*amount),
-            &kernel_tx,
-            input_index,
-            Some(flags),
-            &precomputed,
-        ) {
-            Ok(()) => {}
-            Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
-                return Err(ChainError::consensus("block-script-verify-flag-failed"));
+    prevouts
+        .par_iter()
+        .enumerate()
+        .with_min_len(MIN_INPUTS_PER_TASK)
+        .try_for_each(|(input_index, (script, amount))| {
+            match bitcoinkernel::verify(
+                script,
+                Some(*amount),
+                &kernel_tx,
+                input_index,
+                Some(flags),
+                &precomputed,
+            ) {
+                Ok(()) => Ok(()),
+                Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
+                    Err(ChainError::consensus("block-script-verify-flag-failed"))
+                }
+                Err(error) => Err(ChainFailure::Kernel(error.to_string()).into()),
             }
-            Err(error) => return Err(ChainFailure::Kernel(error.to_string()).into()),
-        }
-    }
-    Ok(())
+        })
 }
 
 /// Applies the net UTXO diff, undo, active entry and tip move in one batch, then updates the

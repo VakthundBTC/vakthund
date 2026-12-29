@@ -15,6 +15,7 @@ block-sync = { workspace = true }
 chain = { workspace = true }
 interfaces = { workspace = true }
 net = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
