@@ -16,7 +16,7 @@ sequenceDiagram
     P -) N: features
     Note over N: store peer features in peer-list
     N -) P: sendheaders
-    Note over P: announces new blocks with headers (BIP130)
+    Note over P: headers preferred, inv still possible (BIP 130)
 ```
 
 ### Features
@@ -25,8 +25,9 @@ TBD
 
 ### sendheaders
 
-`net` sends `sendheaders` (BIP130, empty payload) once the features are exchanged. The peer then announces new blocks
-with `headers` messages instead of `inv` ([standard mode](mode-standard.md)).
+After the features exchange, `net` sends `sendheaders` (BIP 130, empty payload) to express a preference for
+`headers`. The peer may continue announcing blocks by hash in `inv` messages. [Standard mode](mode-standard.md)
+handles either form.
 
 ---
 
@@ -75,7 +76,7 @@ sequenceDiagram
 
 ---
 
-## Header announcements
+## Block announcements
 
 ```mermaid
 sequenceDiagram
@@ -84,15 +85,15 @@ sequenceDiagram
     participant C as connection to the peer
     participant Q as block-sync queue
     participant S as block-sync
-    P -) C: headers
-    Note over C: answers no request — an announcement
-    C -) Q: push {peer, "headers", payload}
-    Q -) S: consume {peer, "headers", payload}
-    Note over S: standard mode — processing headers
+    P -) C: block announcement
+    C -) Q: push {peer, command, payload}
+    Q -) S: consume announcement in standard mode
 ```
 
-Every other message that answers no request, `inv` included, is dropped
-([routing table](../modules/net/README.md#routing-table)).
+Block announcements reach the queue in two forms ([routing table](../modules/net/README.md#routing-table)).
+
+- `headers` carries block headers. If the message answers a pending request, it goes directly to the caller.
+- `inv` carries block hashes. The connection keeps only `MSG_BLOCK` entries and drops the message if none remain.
 
 ### Example
 

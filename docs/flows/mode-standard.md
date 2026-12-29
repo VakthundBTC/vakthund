@@ -1,11 +1,9 @@
 # Mode: Standard
 
-In standard mode the node receives block announcements from connected peers. Because `net` sends `sendheaders` in the
-connection flow, a peer normally announces a new block with a `headers` message carrying the block's header. A peer
-falls back to an `inv` carrying only the block hash when it has more than 8 blocks to announce or does not yet know
-which blocks the node has; `net` drops `inv` messages ([routing table](../modules/net/README.md#routing-table)), and the
-peer's next `headers` announcement catches up. For every announced header `block-sync` decides whether it follows the
-tip or whether the chain has to be reorganized.
+In standard mode the node receives block announcements from connected peers. `net` sends `sendheaders` in the
+connection flow to express a preference for `headers`. It queues both unsolicited `headers` and block inventory
+(`inv`) ([routing table](../modules/net/README.md#routing-table)). For each announcement `block-sync` decides
+whether the candidate follows the tip or whether the chain has to be reorganized.
 
 The [standard machine](../modules/block-sync/state-machines.md#standard-machine) works on one announcement at a time,
 taken from the queue when it is in Idle, with the peer that sent it; the other announcements wait in the queue.
@@ -66,6 +64,11 @@ We first try searching its parent in the `headers` table. If the entry exists, w
 need (i.e. height), and the LCA is found locally: walking back from the parent with `chain.header` until a header of
 the active chain. Otherwise, we start searching the last common ancestor (LCA) with the peer.
 
+The `inv` payload from `net` contains only block hashes. The machine scans backwards for the last `MSG_BLOCK` it can
+follow, skipping known invalid blocks and stored headers with no more work than the tip. If none qualifies, it
+drops the announcement. Otherwise it uses the selected hash as H and starts the same search as for a `headers`
+announcement with an unknown parent (`HeadersRequired`).
+
 The LCA search is a loop of `net.get_headers` requests to the peer that announced H. The first request carries a full
 locator of the active chain, each next request a locator consisting of the last header received; every request carries
 `hash_stop = H`. After each `headers` answer:
@@ -85,10 +88,16 @@ sequenceDiagram
     participant N as net
     participant BS as block-sync
     participant C as chain
-    P -) N: header H
-    N -) BS: queue: {peer, H}
-    BS ->> C: chain.header(H.parent)
-    C -->> BS: not found
+    alt Block inventory
+        P -) N: inv
+        N -) BS: queue block inventory
+        Note over BS: select target H
+    else Headers ending at H with an unknown parent
+        P -) N: headers
+        N -) BS: queue headers
+        BS ->> C: chain.header(first header's parent)
+        C -->> BS: not found
+    end
     loop until an answer has fewer than 2000 headers or ends with H
         Note over BS: build locator
         BS ->> N: net.get_headers(peer, locator, stop = H)

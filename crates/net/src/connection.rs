@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::encoding::{Decode, Decoder, decode_from_slice, encode_to_vec};
 use bitcoin_p2p_messages::address::Address;
-use bitcoin_p2p_messages::message::{CommandString, Ping, Pong};
+use bitcoin_p2p_messages::message::{CommandString, InventoryPayload, Ping, Pong};
+use bitcoin_p2p_messages::message_blockdata::Inventory;
 use bitcoin_p2p_messages::message_network::{UserAgent, VersionMessage};
 use bitcoin_p2p_messages::{Magic, ProtocolVersion, ServiceFlags};
 use interfaces::net::{NetError, PeerFeatures, PeerId};
@@ -255,13 +256,25 @@ impl<Q: MessageQueue> Connection<Q> {
                 // A `headers` that answers no request is an announcement.
                 let response = HeadersResponse::decode(&payload)?;
                 if registered.headers.offer_response(response).is_some() {
-                    let message = RoutedMessage {
-                        peer: self.peer,
-                        command: command_string,
-                        payload,
-                    };
-                    self.queue.push(message)?;
+                    self.announce(command_string, payload)?;
                 }
+            }
+            Command::Inv => {
+                // A peer can keep announcing by hash even after `sendheaders`.
+                let mut inventory: InventoryPayload = decode(command, &payload)?;
+                let original_len = inventory.0.len();
+                inventory
+                    .0
+                    .retain(|item| matches!(item, Inventory::Block(_)));
+                if inventory.0.is_empty() {
+                    return Ok(());
+                }
+                let payload = if inventory.0.len() == original_len {
+                    payload
+                } else {
+                    encode_to_vec(&inventory)
+                };
+                self.announce(command_string, payload)?;
             }
             // A `block` or `notfound` that answers no request is dropped.
             Command::Block => {
@@ -274,10 +287,18 @@ impl<Q: MessageQueue> Connection<Q> {
                     .blocks
                     .offer_response(NotFoundResponse::decode(&payload)?);
             }
-            // Not answered in v0.1; `inv` announcements are caught up by `headers` ones.
-            Command::Inv | Command::GetHeaders | Command::GetData => {}
+            // Not answered in v0.1.
+            Command::GetHeaders | Command::GetData => {}
         }
         Ok(())
+    }
+
+    fn announce(&self, command: CommandString, payload: Vec<u8>) -> Result<(), QueueError> {
+        self.queue.push(RoutedMessage {
+            peer: self.peer,
+            command,
+            payload,
+        })
     }
 
     async fn write<W: AsyncWrite + Unpin>(

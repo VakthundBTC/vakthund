@@ -31,7 +31,7 @@ failures) and the [invalid blocks](state-machines.md#invalid-blocks).
 
 ### Communication
 
-The module takes header announcements from its [queue](state-machines.md#queue), filled by `net`. It calls both `net`
+The module takes block announcements from its [queue](state-machines.md#queue), filled by `net`. It calls both `net`
 and `chain` directly; every call is synchronous, requests to peers included: `net` returns the peer's answer
 ([requests](../net/README.md#requests)).
 
@@ -54,7 +54,7 @@ times; then the peer has failed ([failed requests](state-machines.md#failed-requ
 
 ## Interface
 
-`block-sync` exposes no calls to other modules. Its only input from other modules is its queue of header announcements,
+`block-sync` exposes no calls to other modules. Its only input from other modules is its queue of block announcements,
 which `net` reaches through a push-only interface: it can push a message, but cannot read the queue.
 
 ---
