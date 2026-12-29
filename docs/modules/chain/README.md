@@ -225,6 +225,9 @@ Each call runs its handler directly.
 | `tip`, `header`, `header_at`                                                       | the caller's task, read from memory |
 | `store_headers`, `store_block`, `connect_block`, `disconnect_tip`, `block`, `coin` | the runtime's blocking thread pool  |
 
+`connect_block` checks the scripts of a block on rayon's global thread pool and waits for the result. The node creates
+the pool at start-up, with one thread per core, except one.
+
 Calls may run concurrently, except `connect_block` and `disconnect_tip`: they MUST NOT overlap with each other or with
 themselves. The caller MUST ensure it. Currently, the `block-sync` is the only module that calls them, and it
 awaits each call before it makes the next.

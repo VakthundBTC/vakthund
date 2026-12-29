@@ -4,8 +4,6 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
 
 use bitcoin::constants::MAX_BLOCK_SIGOPS_COST;
 use bitcoin::encoding::encode_to_vec;
@@ -18,20 +16,23 @@ use bitcoin::{
 };
 use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
 use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
-use store::{Batch, Store};
+use rayon::prelude::*;
+use store::Batch;
 
 use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
 use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
 use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
 
-/// Minimum number of non-coinbase transactions before spawning worker threads for script checks.
-const PARALLEL_VERIFY_MIN_TXS: usize = 16;
+/// The script checks of a large transaction are split into tasks of at least this many inputs.
+const MIN_INPUTS_PER_TASK: usize = 16;
+/// The coins of a block are read in tasks of at least this many.
+const MIN_COINS_PER_TASK: usize = 32;
 
 /// `docs/modules/chain/README.md`, "Blocks" (`connect_block`).
 pub fn connect_block(state: &State, hash: BlockHash) -> Result<Tip, ChainError> {
     let block = BlockToConnect::load(state, hash)?;
-    let prepared = BlockValidationContext::new(state, &block).validate()?;
+    let prepared = BlockValidationContext::new(state, &block)?.validate()?;
     verify_block_scripts(&block, &prepared)?;
     commit_block(state, &block, &prepared)
 }
@@ -50,53 +51,33 @@ impl BlockToConnect {
     fn load(state: &State, hash: BlockHash) -> Result<Self, ChainError> {
         // Only `connect_block` and `disconnect_tip` mutate the active chain, and the caller never
         // overlaps them, so the tip and parent MTP read here stay valid until commit.
-        let (entry, parent_mtp, enforce_bip30) = state.with_index(|index| {
-            let entry = index
-                .header(&hash)
-                .cloned()
-                .ok_or(ChainError::UnknownHeader)?;
-            if !entry.has_block {
-                return Err(ChainError::NoBlock);
-            }
-            let tip = index.tip()?;
+        let entry = read::header(state, hash)?.ok_or(ChainError::UnknownHeader)?;
+        if !entry.has_block {
+            return Err(ChainError::NoBlock);
+        }
 
-            if entry.header.prev_blockhash != tip.hash {
-                return Err(ChainError::NotSequential);
-            }
-            let parent_mtp = index
-                .active_entry(tip.height)
-                .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
-                .median_time_past;
-            let enforce_bip30 = if state.consensus.is_bip30_exception(entry.height, hash) {
-                false
-            } else if entry.height >= BIP30_REACTIVATION_HEIGHT {
-                true
-            } else {
-                // Core skips BIP30 only when the BIP34 activation block is an active ancestor (so
-                // `height > bip34_height` on mainnet). Testnet4 and regtest have no BIP34 hash and
-                // always enforce BIP30.
-                !state.consensus.bip34_hash.is_some_and(|bip34_hash| {
-                    index.is_active(bip34_hash, state.consensus.params.bip34_height)
-                })
-            };
-            Ok((entry, parent_mtp, enforce_bip30))
-        })?;
+        let tip = read::tip(state)?;
+        if entry.header.prev_blockhash != tip.hash {
+            return Err(ChainError::NotSequential);
+        }
 
         let block = read::block(state, hash)?
             .ok_or_else(|| ChainError::storage("header has_block is true but block is missing"))?;
-
         if block.block_hash() != hash {
             return Err(ChainError::storage("stored block hash does not match key"));
         }
 
-        let script_flags = state.consensus.script_flags(entry.height, hash);
+        let height = entry.height;
+
         Ok(Self {
             hash,
             entry,
             block,
-            parent_mtp,
-            enforce_bip30,
-            script_flags,
+            parent_mtp: read::active_entry(state, tip.height)?
+                .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
+                .median_time_past,
+            enforce_bip30: enforce_bip30(state, height, hash)?,
+            script_flags: state.consensus.script_flags(height, hash),
         })
     }
 
@@ -109,31 +90,73 @@ impl BlockToConnect {
     }
 }
 
+fn enforce_bip30(state: &State, height: BlockHeight, hash: BlockHash) -> Result<bool, ChainError> {
+    if state.consensus.is_bip30_exception(height, hash) {
+        return Ok(false);
+    }
+
+    if height >= BIP30_REACTIVATION_HEIGHT {
+        return Ok(true);
+    }
+    // Core skips BIP30 only when the BIP34 activation block is an active ancestor (so
+    // `height > bip34_height` on mainnet). Testnet4 and regtest have no BIP34 hash and
+    // always enforce BIP30.
+
+    let Some(bip34_hash) = state.consensus.bip34_hash else {
+        return Ok(true);
+    };
+
+    Ok(!read::is_active(
+        state,
+        bip34_hash,
+        state.consensus.params.bip34_height,
+    )?)
+}
+
 enum CoinChange {
     Created(Coin),
-    /// Masks a persistent coin in RocksDB until commit.
+    /// Masks a stored coin until commit.
     Spent,
 }
 
-/// In-memory diff over the persistent `coins` table during block validation.
-struct CoinsView<'a> {
-    store: &'a Store,
+/// The coins a block can spend during its validation, and its changes to the `coins` table.
+struct CoinsView {
+    /// The coins of the block's inputs that were in the store before the block.
+    stored: HashMap<OutPoint, Coin>,
     changes: HashMap<OutPoint, CoinChange>,
 }
 
-impl<'a> CoinsView<'a> {
-    fn new(store: &'a Store) -> Self {
-        Self {
-            store,
+impl CoinsView {
+    /// Reads the coins of all inputs on rayon's global thread pool. The store does not change until
+    /// the block is committed, so reading them before the checks gives the same coins. A coin that
+    /// is not stored is left out: the block creates it, or it is missing or already spent.
+    fn load(state: &State, transactions: &[Transaction]) -> Result<Self, ChainError> {
+        let outpoints: Vec<OutPoint> = transactions
+            .iter()
+            .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
+            .collect();
+
+        let stored = outpoints
+            .par_iter()
+            .with_min_len(MIN_COINS_PER_TASK)
+            .filter_map(|&outpoint| match read::coin(state, outpoint) {
+                Ok(coin) => coin.map(|coin| Ok((outpoint, coin))),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(Self {
+            stored,
             changes: HashMap::new(),
-        }
+        })
     }
 
-    fn get(&self, outpoint: &OutPoint) -> Result<Option<Coin>, ChainError> {
+    /// The changes of this block win over the stored coins.
+    fn get(&self, outpoint: &OutPoint) -> Option<&Coin> {
         match self.changes.get(outpoint) {
-            Some(CoinChange::Created(coin)) => Ok(Some(coin.clone())),
-            Some(CoinChange::Spent) => Ok(None),
-            None => self.store.get::<Coins>(outpoint).or_storage_err(),
+            Some(CoinChange::Created(coin)) => Some(coin),
+            Some(CoinChange::Spent) => None,
+            None => self.stored.get(outpoint),
         }
     }
 
@@ -160,6 +183,7 @@ impl<'a> CoinsView<'a> {
             if output.script_pubkey.is_op_return() || output.script_pubkey.len() > MAX_SCRIPT_SIZE {
                 continue;
             }
+
             self.changes.insert(
                 OutPoint { txid, vout },
                 CoinChange::Created(Coin {
@@ -188,8 +212,8 @@ struct ScriptJob {
     spent_coins: Range<usize>,
 }
 
-struct PreparedBlock<'a> {
-    coins: CoinsView<'a>,
+struct PreparedBlock {
+    coins: CoinsView,
     undo: Vec<Coin>,
     script_jobs: Vec<ScriptJob>,
 }
@@ -199,7 +223,7 @@ struct PreparedBlock<'a> {
 struct BlockValidationContext<'a> {
     state: &'a State,
     block: &'a BlockToConnect,
-    coins: CoinsView<'a>,
+    coins: CoinsView,
     undo: Vec<Coin>,
     script_jobs: Vec<ScriptJob>,
     total_sigop_cost: usize,
@@ -208,27 +232,32 @@ struct BlockValidationContext<'a> {
 }
 
 impl<'a> BlockValidationContext<'a> {
-    fn new(state: &'a State, block: &'a BlockToConnect) -> Self {
+    fn new(state: &'a State, block: &'a BlockToConnect) -> Result<Self, ChainError> {
         let has_p2sh = (block.script_flags & bitcoinkernel::VERIFY_P2SH) != 0;
         let has_witness = (block.script_flags & bitcoinkernel::VERIFY_WITNESS) != 0;
-        // P2SH and WITNESS are always enabled together (neither only on block 170,060).
-        debug_assert_eq!(has_p2sh, has_witness);
-        let non_coinbase_len = block.transactions().len().saturating_sub(1);
-        Self {
+        if has_p2sh ^ has_witness {
+            return Err(ChainError::Fatal(ChainFailure::Kernel(
+                "P2SH and WITNESS flags differ".into(),
+            )));
+        }
+
+        let non_coinbase = block.transactions().get(1..).unwrap_or_default();
+
+        Ok(Self {
             state,
             block,
-            coins: CoinsView::new(&state.store),
+            coins: CoinsView::load(state, non_coinbase)?,
             undo: Vec::new(),
-            script_jobs: Vec::with_capacity(non_coinbase_len),
+            script_jobs: Vec::with_capacity(non_coinbase.len()),
             total_sigop_cost: 0,
             total_fees: Amount::ZERO,
             count_p2sh_and_witness: has_p2sh && has_witness,
-        }
+        })
     }
 
     /// Runs contextual and UTXO checks in Bitcoin Core's order (`ContextualCheckBlock`, then
     /// `ConnectBlock` up to script verification).
-    fn validate(mut self) -> Result<PreparedBlock<'a>, ChainError> {
+    fn validate(mut self) -> Result<PreparedBlock, ChainError> {
         let transactions = self.block.transactions();
         let Some((coinbase, non_coinbase)) = transactions.split_first() else {
             return Err(ChainError::storage("stored block has no transactions"));
@@ -248,6 +277,7 @@ impl<'a> BlockValidationContext<'a> {
             let tx_index = offset + 1;
             self.apply_transaction(tx_index, tx, txids[tx_index])?;
         }
+
         self.check_coinbase_reward(coinbase)?;
 
         Ok(PreparedBlock {
@@ -265,11 +295,13 @@ impl<'a> BlockValidationContext<'a> {
         } else {
             self.block.entry.header.time.to_u32()
         };
+
         for tx in transactions {
             if !is_final_tx(tx, height, cutoff) {
                 return Err(ChainError::consensus("bad-txns-nonfinal"));
             }
         }
+
         Ok(())
     }
 
@@ -279,15 +311,19 @@ impl<'a> BlockValidationContext<'a> {
         if height < self.state.consensus.params.bip34_height {
             return Ok(());
         }
+
         let mut expected = ScriptSigBuf::new();
         expected.push_int_unchecked(i64::from(height.to_u32()));
+
         let matches = coinbase
             .inputs
             .first()
             .is_some_and(|input| input.script_sig.as_bytes().starts_with(expected.as_bytes()));
+
         if !matches {
             return Err(ChainError::consensus("bad-cb-height"));
         }
+
         Ok(())
     }
 
@@ -324,21 +360,21 @@ impl<'a> BlockValidationContext<'a> {
             .checked_add(tx_fee)
             .ok_or_else(|| ChainError::consensus("bad-txns-accumulated-fee-outofrange"))?;
         self.check_bip68(tx, &spent_coins)?;
-        self.count_tx_sigops(tx, &spent_coins)?;
+        self.check_tx_sigops(tx, &spent_coins)?;
         self.record_transaction(tx_index, tx, txid, spent_coins);
         Ok(())
     }
 
-    /// Resolves every input from the block overlay or persistent `coins`. Duplicate inputs within
-    /// a transaction were already rejected by `store_block`.
+    /// The coins the inputs spend: from earlier blocks or earlier transactions of this block.
+    /// Duplicate inputs within a transaction were already rejected by `store_block`.
     fn resolve_inputs(&self, tx: &Transaction) -> Result<Vec<Coin>, ChainError> {
         let mut spent_coins = Vec::with_capacity(tx.inputs.len());
         for input in &tx.inputs {
             let coin = self
                 .coins
-                .get(&input.previous_output)?
+                .get(&input.previous_output)
                 .ok_or_else(|| ChainError::consensus("bad-txns-inputs-missingorspent"))?;
-            spent_coins.push(coin);
+            spent_coins.push(coin.clone());
         }
         Ok(spent_coins)
     }
@@ -350,26 +386,32 @@ impl<'a> BlockValidationContext<'a> {
         spent_coins: &[Coin],
     ) -> Result<Amount, ChainError> {
         let height = self.block.height();
+
         let mut value_in = Amount::ZERO;
+
         for coin in spent_coins {
             let age = height
                 .to_u32()
                 .checked_sub(coin.height.to_u32())
                 .ok_or_else(|| ChainError::storage("spent coin height exceeds candidate height"))?;
+
             if coin.is_coinbase && age < COINBASE_MATURITY {
                 return Err(ChainError::consensus(
                     "bad-txns-premature-spend-of-coinbase",
                 ));
             }
+
             value_in = value_in
                 .checked_add(coin.output.amount)
                 .ok_or_else(|| ChainError::consensus("bad-txns-inputvalues-outofrange"))?;
         }
+
         let value_out = tx
             .outputs
             .iter()
             .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.amount))
             .ok_or_else(|| ChainError::consensus("bad-txns-txouttotal-toolarge"))?;
+
         value_in
             .checked_sub(value_out)
             .ok_or_else(|| ChainError::consensus("bad-txns-in-belowout"))
@@ -381,10 +423,12 @@ impl<'a> BlockValidationContext<'a> {
         if height < self.state.consensus.csv_height || tx.version < Version::TWO {
             return Ok(());
         }
+
         for (input, coin) in tx.inputs.iter().zip(spent_coins) {
             let Some(lock) = input.sequence.to_relative_lock_time() else {
                 continue;
             };
+
             match lock {
                 relative::LockTime::Blocks(blocks) => {
                     // `min_height` is the last invalid block height, as in Bitcoin Core.
@@ -409,34 +453,42 @@ impl<'a> BlockValidationContext<'a> {
                 }
             }
         }
+
         Ok(())
     }
 
-    fn count_tx_sigops(
+    fn check_tx_sigops(
         &mut self,
         tx: &Transaction,
         spent_coins: &[Coin],
     ) -> Result<(), ChainError> {
-        let cost = if !self.count_p2sh_and_witness {
-            tx.total_sigop_cost(|_| None)
-        } else if tx.inputs.len() <= 16 {
-            tx.total_sigop_cost(|outpoint| {
+        let cost = self.tx_sigops(tx, spent_coins);
+        self.add_sigops(cost)
+    }
+
+    fn tx_sigops(&self, tx: &Transaction, spent_coins: &[Coin]) -> usize {
+        if !self.count_p2sh_and_witness {
+            return tx.total_sigop_cost(|_| None);
+        }
+
+        if tx.inputs.len() <= 16 {
+            return tx.total_sigop_cost(|outpoint| {
                 tx.inputs
                     .iter()
                     .zip(spent_coins)
                     .find(|(input, _)| &input.previous_output == outpoint)
                     .map(|(_, coin)| coin.output.clone())
-            })
-        } else {
-            let prevouts: HashMap<OutPoint, &TxOut> = tx
-                .inputs
-                .iter()
-                .zip(spent_coins)
-                .map(|(input, coin)| (input.previous_output, &coin.output))
-                .collect();
-            tx.total_sigop_cost(|outpoint| prevouts.get(outpoint).copied().cloned())
-        };
-        self.add_sigops(cost)
+            });
+        }
+
+        let prevouts: HashMap<OutPoint, &TxOut> = tx
+            .inputs
+            .iter()
+            .zip(spent_coins)
+            .map(|(input, coin)| (input.previous_output, &coin.output))
+            .collect();
+
+        tx.total_sigop_cost(|outpoint| prevouts.get(outpoint).copied().cloned())
     }
 
     fn add_sigops(&mut self, cost: usize) -> Result<(), ChainError> {
@@ -459,10 +511,12 @@ impl<'a> BlockValidationContext<'a> {
             self.coins.spend(input.previous_output);
             self.undo.push(coin);
         }
+
         self.script_jobs.push(ScriptJob {
             tx_index,
             spent_coins: start..self.undo.len(),
         });
+
         self.coins.add_outputs(tx, txid, self.block.height(), false);
     }
 
@@ -472,12 +526,15 @@ impl<'a> BlockValidationContext<'a> {
             .consensus
             .block_subsidy(self.block.height())
             .saturating_add(self.total_fees.to_sat());
+
         let coinbase_value = coinbase.outputs.iter().fold(0u64, |sum, output| {
             sum.saturating_add(output.amount.to_sat())
         });
+
         if coinbase_value > max_reward {
             return Err(ChainError::consensus("bad-cb-amount"));
         }
+
         Ok(())
     }
 }
@@ -486,82 +543,28 @@ fn is_final_tx(tx: &Transaction, height: BlockHeight, lock_time_cutoff: u32) -> 
     if !tx.is_lock_time_enabled() {
         return true;
     }
+
     match tx.lock_time {
         absolute::LockTime::Blocks(lock_height) => lock_height.to_u32() < height.to_u32(),
         absolute::LockTime::Seconds(lock_time) => lock_time.to_u32() < lock_time_cutoff,
     }
 }
 
-/// Verifies scripts of every non-coinbase transaction via `bitcoinkernel`, using scoped worker
-/// threads for larger blocks.
+/// Verifies the scripts of every non-coinbase transaction via `bitcoinkernel` on rayon's global
+/// thread pool. Stops at the first failure.
 fn verify_block_scripts(
     block: &BlockToConnect,
-    prepared: &PreparedBlock<'_>,
+    prepared: &PreparedBlock,
 ) -> Result<(), ChainError> {
     let transactions = block.transactions();
-    let jobs = &prepared.script_jobs;
-    let flags = block.script_flags;
+    let undo = &prepared.undo;
 
-    // Leave one core free for Tokio I/O and RocksDB background work.
-    let workers = thread::available_parallelism()
-        .map_or(1, |count| count.get().saturating_sub(1).max(1))
-        .min(jobs.len());
-    if workers <= 1 || jobs.len() < PARALLEL_VERIFY_MIN_TXS {
-        for job in jobs {
-            verify_transaction_scripts(
-                &transactions[job.tx_index],
-                &prepared.undo[job.spent_coins.clone()],
-                flags,
-            )?;
-        }
-        return Ok(());
-    }
-
-    let next = AtomicUsize::new(0);
-    // Every worker is joined before commit; this flag only avoids unnecessary work after a failure.
-    let failed = AtomicBool::new(false);
-    let run_worker = || -> Result<(), ChainError> {
-        loop {
-            if failed.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(job) = jobs.get(index) else {
-                return Ok(());
-            };
-            let result = verify_transaction_scripts(
-                &transactions[job.tx_index],
-                &prepared.undo[job.spent_coins.clone()],
-                flags,
-            );
-            if let Err(error) = result {
-                failed.store(true, Ordering::Relaxed);
-                return Err(error);
-            }
-        }
-    };
-
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 0..(workers - 1) {
-            handles.push(scope.spawn(run_worker));
-        }
-        let mut first_error = run_worker().err();
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    if matches!(error, ChainError::Fatal(_)) || first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    prepared.script_jobs.par_iter().try_for_each(|job| {
+        verify_transaction_scripts(
+            &transactions[job.tx_index],
+            &undo[job.spent_coins.clone()],
+            block.script_flags,
+        )
     })
 }
 
@@ -581,8 +584,10 @@ fn verify_transaction_scripts(
     for coin in spent_coins {
         let script = bitcoinkernel::ScriptPubkey::new(coin.output.script_pubkey.as_bytes())
             .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
+
         let amount = i64::try_from(coin.output.amount.to_sat())
             .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
+
         kernel_outputs.push(bitcoinkernel::TxOut::new(&script, amount));
         prevouts.push((script, amount));
     }
@@ -590,23 +595,26 @@ fn verify_transaction_scripts(
     let precomputed = bitcoinkernel::PrecomputedTransactionData::new(&kernel_tx, &kernel_outputs)
         .map_err(|error| ChainFailure::Kernel(error.to_string()))?;
 
-    for (input_index, (script, amount)) in prevouts.iter().enumerate() {
-        match bitcoinkernel::verify(
-            script,
-            Some(*amount),
-            &kernel_tx,
-            input_index,
-            Some(flags),
-            &precomputed,
-        ) {
-            Ok(()) => {}
-            Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
-                return Err(ChainError::consensus("block-script-verify-flag-failed"));
+    prevouts
+        .par_iter()
+        .enumerate()
+        .with_min_len(MIN_INPUTS_PER_TASK)
+        .try_for_each(|(input_index, (script, amount))| {
+            match bitcoinkernel::verify(
+                script,
+                Some(*amount),
+                &kernel_tx,
+                input_index,
+                Some(flags),
+                &precomputed,
+            ) {
+                Ok(()) => Ok(()),
+                Err(KernelError::ScriptVerify(ScriptVerifyError::Invalid)) => {
+                    Err(ChainError::consensus("block-script-verify-flag-failed"))
+                }
+                Err(error) => Err(ChainFailure::Kernel(error.to_string()).into()),
             }
-            Err(error) => return Err(ChainFailure::Kernel(error.to_string()).into()),
-        }
-    }
-    Ok(())
+        })
 }
 
 /// Applies the net UTXO diff, undo, active entry and tip move in one batch, then updates the
@@ -614,7 +622,7 @@ fn verify_transaction_scripts(
 fn commit_block(
     state: &State,
     block: &BlockToConnect,
-    prepared: &PreparedBlock<'_>,
+    prepared: &PreparedBlock,
 ) -> Result<Tip, ChainError> {
     let mut batch = state.store.batch();
     prepared.coins.write_to(&mut batch)?;

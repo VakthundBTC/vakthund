@@ -3,11 +3,13 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
 
 use interfaces::net::{Net, NetError};
 use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use net::NetManager;
 use node::config::Config;
+use rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
 use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -24,6 +26,8 @@ enum NodeError {
     Signal(io::Error),
     #[error("runtime: {0}")]
     Runtime(io::Error),
+    #[error("script check threads: {0}")]
+    ScriptThreads(ThreadPoolBuildError),
 }
 
 /// Stands in for the block-sync queue until `block-sync` exists: prints the messages and drops
@@ -54,7 +58,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match build_runtime().and_then(|runtime| runtime.block_on(run(config))) {
+
+    let result = build_script_threads()
+        .and_then(|()| build_runtime())
+        .and_then(|runtime| runtime.block_on(run(config)));
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -70,6 +79,17 @@ fn build_runtime() -> Result<Runtime, NodeError> {
         .max_blocking_threads(MAX_BLOCKING_THREADS)
         .build()
         .map_err(NodeError::Runtime)
+}
+
+/// Rayon's global pool, on which `chain` checks the scripts of a block: one thread per core, except
+/// one core left for the network and RocksDB.
+fn build_script_threads() -> Result<(), NodeError> {
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    ThreadPoolBuilder::new()
+        .num_threads(cores.saturating_sub(1).max(1))
+        .thread_name(|index| format!("script-{index}"))
+        .build_global()
+        .map_err(NodeError::ScriptThreads)
 }
 
 /// Runs until SIGINT or SIGTERM, or a node failure.
