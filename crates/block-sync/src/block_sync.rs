@@ -9,7 +9,7 @@ use interfaces::net::Net;
 use crate::config::BlockSyncConfig;
 use crate::context::Context;
 use crate::error::Error;
-use crate::machine::{Input, Machine, Mode, Outcome, Until};
+use crate::machine::{Machine, Mode, Outcome};
 use crate::queue::QueueReceiver;
 
 /// `block-sync`: runs the machines ("The loop"). Holds the context until the first machine takes
@@ -19,9 +19,15 @@ pub struct BlockSync<N, C> {
 }
 
 impl<N: Net, C: Chain> BlockSync<N, C> {
-    pub fn new(net: N, chain: C, config: &BlockSyncConfig, network: Network) -> Self {
+    pub fn new(
+        net: N,
+        chain: C,
+        config: &BlockSyncConfig,
+        network: Network,
+        announcements: QueueReceiver,
+    ) -> Self {
         Self {
-            ctx: Context::new(net, chain, config, network),
+            ctx: Context::new(net, chain, config, network, announcements),
         }
     }
 
@@ -42,16 +48,12 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
     /// One step of the current machine per pass, and the next announcement while it waits;
     /// returns only on a node failure. How it stops is not specified yet
     /// (`docs/architecture/overview.md`, "Lifecycle").
-    pub async fn run(self, mut announcements: QueueReceiver) -> Result<Infallible, Error> {
+    pub async fn run(self) -> Result<Infallible, Error> {
         let mut machine = self.init_machine().await?;
         loop {
             match machine.step().await? {
                 Outcome::Event(_transition) => {}
-                Outcome::Wait(Until::Input) => {
-                    let message = announcements.recv().await.ok_or(Error::QueueClosed)?;
-                    machine.set_input(Input::Announcement(message));
-                }
-                Outcome::Wait(Until::Delay(delay)) => tokio::time::sleep(delay).await,
+                Outcome::Wait(delay) => tokio::time::sleep(delay).await,
                 Outcome::ModeChange(mode) => {
                     machine = Machine::new(mode, machine.into_context()).await?
                 }

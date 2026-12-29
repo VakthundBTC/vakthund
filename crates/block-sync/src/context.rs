@@ -8,8 +8,8 @@ use bitcoin::{Block, BlockHash, Network, Work};
 use interfaces::chain::Chain;
 use interfaces::net::{Net, NetError, PeerId};
 
+use crate::QueueReceiver;
 use crate::config::BlockSyncConfig;
-use crate::machine::Input;
 
 /// What every machine shares: the `net` and `chain` calls, the config, the invalid blocks and the
 /// input. Owned by the current machine.
@@ -18,30 +18,33 @@ pub struct Context<N, C> {
     pub(crate) chain: C,
     /// Blocks found invalid by consensus ("Invalid blocks"). In memory only: lost on a restart.
     pub(crate) invalid_blocks: HashSet<BlockHash>,
-    /// Put by the loop for an action that waits; the action takes it when it runs again.
-    pub(crate) input: Option<Input>,
     pub(crate) config: BlockSyncConfig,
     pub(crate) network: Network,
+    pub(crate) announcements: QueueReceiver,
 }
 
 /// A machine that owns the context. The loop reaches the context through it to give an input,
 /// and takes it back on a mode change.
 pub trait ContextHolder<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C>;
-
     /// Ends the machine; its context goes to the next one.
     fn into_context(self) -> Context<N, C>;
 }
 
 impl<N: Net, C: Chain> Context<N, C> {
-    pub fn new(net: N, chain: C, config: &BlockSyncConfig, network: Network) -> Self {
+    pub fn new(
+        net: N,
+        chain: C,
+        config: &BlockSyncConfig,
+        network: Network,
+        announcements: QueueReceiver,
+    ) -> Self {
         Self {
             net,
             chain,
             invalid_blocks: HashSet::new(),
-            input: None,
             config: config.clone(),
             network,
+            announcements,
         }
     }
 

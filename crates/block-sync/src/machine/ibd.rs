@@ -11,7 +11,7 @@ use interfaces::chain::{Chain, ChainError, Tip};
 use interfaces::net::{Net, PeerId, PeerState};
 
 use crate::context::{Context, ContextHolder};
-use crate::machine::{Mode, Outcome, StateMachine, Until};
+use crate::machine::{Mode, Outcome, StateMachine};
 use crate::{Error, MAX_HEADERS, locator_heights};
 
 /// How long ChoosePeer waits before it looks for a peer again.
@@ -196,7 +196,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
             return Ok(Outcome::Event(Event::PeerChosen));
         }
 
-        Ok(Outcome::Wait(Until::Delay(PEER_WAIT)))
+        Ok(Outcome::Wait(PEER_WAIT))
     }
 
     fn peer(&self) -> Result<PeerId, Error> {
@@ -473,10 +473,6 @@ impl<N: Net, C: Chain> StateMachine for IbdMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ContextHolder<N, C> for IbdMachine<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C> {
-        &mut self.ctx
-    }
-
     fn into_context(self) -> Context<N, C> {
         self.ctx
     }

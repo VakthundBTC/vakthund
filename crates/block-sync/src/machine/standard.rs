@@ -14,7 +14,7 @@ use interfaces::queue::RoutedMessage;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
-use crate::machine::{Fork, Input, Mode, Outcome, StateMachine, Until};
+use crate::machine::{Fork, Mode, Outcome, StateMachine};
 use crate::{MAX_HEADERS, locator_heights};
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
@@ -97,10 +97,14 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.blocks_to_download.clear();
         self.downloaded = 0;
 
-        match self.ctx.input.take() {
-            None => Ok(Outcome::Wait(Until::Input)),
-            Some(Input::Announcement(message)) => Ok(self.announced(message).await?),
-        }
+        let message = self
+            .ctx
+            .announcements
+            .recv()
+            .await
+            .ok_or(Error::QueueClosed)?;
+
+        self.announced(message).await
     }
 
     async fn announced(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
@@ -401,10 +405,6 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ContextHolder<N, C> for StandardMachine<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C> {
-        &mut self.ctx
-    }
-
     fn into_context(self) -> Context<N, C> {
         self.ctx
     }
