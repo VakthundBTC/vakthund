@@ -34,7 +34,7 @@ pub enum Mode {
 /// What an action returns.
 pub enum Outcome<E> {
     Event(E),
-    /// No event until what it waits for; the loop then runs the action again.
+    /// The loop runs the action again after the delay.
     Wait(Duration),
     /// Emitted by a terminal state, instead of an event.
     ModeChange(Mode),

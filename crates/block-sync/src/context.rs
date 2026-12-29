@@ -12,7 +12,7 @@ use crate::QueueReceiver;
 use crate::config::BlockSyncConfig;
 
 /// What every machine shares: the `net` and `chain` calls, the config, the invalid blocks and the
-/// input. Owned by the current machine.
+/// announcement queue. Owned by the current machine.
 pub struct Context<N, C> {
     pub(crate) net: N,
     pub(crate) chain: C,
@@ -23,8 +23,7 @@ pub struct Context<N, C> {
     pub(crate) announcements: QueueReceiver,
 }
 
-/// A machine that owns the context. The loop reaches the context through it to give an input,
-/// and takes it back on a mode change.
+/// A machine that owns the context. The loop takes the context back on a mode change.
 pub trait ContextHolder<N, C> {
     /// Ends the machine; its context goes to the next one.
     fn into_context(self) -> Context<N, C>;

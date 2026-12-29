@@ -45,9 +45,8 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         Machine::new(mode, self.ctx).await
     }
 
-    /// One step of the current machine per pass, and the next announcement while it waits;
-    /// returns only on a node failure. How it stops is not specified yet
-    /// (`docs/architecture/overview.md`, "Lifecycle").
+    /// One step of the current machine per pass; returns only on a node failure. How it stops is
+    /// not specified yet (`docs/architecture/overview.md`, "Lifecycle").
     pub async fn run(self) -> Result<Infallible, Error> {
         let mut machine = self.init_machine().await?;
         loop {
