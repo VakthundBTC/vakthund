@@ -74,7 +74,7 @@ impl BlockToConnect {
             parent_mtp: read::active_entry(state, tip.height)?
                 .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
                 .median_time_past,
-            enforce_bip30: enforce_bip30(state, &state.consensus, height, hash)?,
+            enforce_bip30: enforce_bip30(state, height, hash)?,
             script_flags: state.consensus.script_flags(height, hash),
         })
     }
@@ -88,13 +88,8 @@ impl BlockToConnect {
     }
 }
 
-fn enforce_bip30(
-    state: &State,
-    consensus: &Consensus,
-    height: BlockHeight,
-    hash: BlockHash,
-) -> Result<bool, ChainError> {
-    if consensus.is_bip30_exception(height, hash) {
+fn enforce_bip30(state: &State, height: BlockHeight, hash: BlockHash) -> Result<bool, ChainError> {
+    if state.consensus.is_bip30_exception(height, hash) {
         return Ok(false);
     }
 
@@ -105,14 +100,14 @@ fn enforce_bip30(
     // `height > bip34_height` on mainnet). Testnet4 and regtest have no BIP34 hash and
     // always enforce BIP30.
 
-    let Some(bip34_hash) = consensus.bip34_hash else {
+    let Some(bip34_hash) = state.consensus.bip34_hash else {
         return Ok(true);
     };
 
     Ok(!read::is_active(
         state,
         bip34_hash,
-        consensus.params.bip34_height,
+        state.consensus.params.bip34_height,
     )?)
 }
 
@@ -221,8 +216,7 @@ impl<'a> BlockValidationContext<'a> {
         let has_witness = (block.script_flags & bitcoinkernel::VERIFY_WITNESS) != 0;
         if has_p2sh ^ has_witness {
             return Err(ChainError::Fatal(ChainFailure::Kernel(
-                "P2SH and WITNESS are always enabled together (neither only on block 170,060)"
-                    .into(),
+                "P2SH and WITNESS flags differ".into(),
             )));
         }
 
