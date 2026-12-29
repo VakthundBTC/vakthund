@@ -1,6 +1,5 @@
-//! A handler per call. Handlers run on the blocking thread pool and never send requests to a
-//! queue: they call internal functions directly. A poisoned index lock means a handler panicked
-//! while writing, so it is answered with `Stopped`.
+//! A handler per call. A poisoned index lock means a handler panicked while writing, so it is
+//! answered with `Stopped`.
 
 mod connect_block;
 mod disconnect_tip;
@@ -24,6 +23,6 @@ pub(super) trait StorageResultExt<T> {
 
 impl<T, E: Display> StorageResultExt<T> for Result<T, E> {
     fn or_storage(self) -> Result<T, ChainError> {
-        self.map_err(|error| ChainError::Storage(error.to_string()))
+        self.map_err(|error| ChainError::storage(error.to_string()))
     }
 }

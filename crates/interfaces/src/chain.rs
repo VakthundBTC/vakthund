@@ -1,5 +1,6 @@
-//! Interface of `chain` (`docs/modules/chain/README.md`). `connect_block` and `disconnect_tip` run
-//! one at a time; other calls may run concurrently.
+//! Interface of `chain` (`docs/modules/chain/README.md`). `connect_block` and `disconnect_tip` must
+//! not overlap: the caller awaits one to its end before it starts another. Other calls may run
+//! concurrently.
 
 use std::fmt;
 use std::future::Future;
@@ -48,6 +49,24 @@ pub struct ValidatedHeaders {
     pub last_chain_work: Work,
 }
 
+/// A node failure: the caller must stop the node.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChainFailure {
+    /// The store engine failed, or the stored data is inconsistent.
+    #[error("storage failure: {0}")]
+    Storage(String),
+    /// The system clock cannot give the current time.
+    #[error("clock failure: {0}")]
+    Clock(String),
+    /// `bitcoinkernel` failed unexpectedly during script verification.
+    #[error("kernel failure: {0}")]
+    Kernel(String),
+    /// `chain` can no longer answer: a handler panicked.
+    #[error("chain stopped")]
+    Stopped,
+}
+
+/// Every variant except `Fatal` is a rejection that writes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChainError {
     #[error("header is not stored")]
@@ -68,20 +87,10 @@ pub enum ChainError {
     Consensus { reason: RejectReason },
     #[error("genesis block cannot be disconnected")]
     TipIsGenesis,
-    /// The store engine failed; the message is the engine's error.
-    #[error("storage failure: {0}")]
-    Storage(String),
     #[error("not enough work: {0}")]
     NotEnoughWork(Work),
-    /// The system clock cannot give the current time.
-    #[error("clock failure: {0}")]
-    Clock(String),
-    /// `bitcoinkernel` failed unexpectedly during script verification.
-    #[error("kernel failure: {0}")]
-    Kernel(String),
-    /// `chain` no longer answers: a handler failed or the workers stopped.
-    #[error("chain stopped")]
-    Stopped,
+    #[error(transparent)]
+    Fatal(#[from] ChainFailure),
 }
 
 impl ChainError {
@@ -104,27 +113,12 @@ impl ChainError {
         }
     }
 
-    /// Whether this error is a node failure (the node must stop) rather than a validation or
-    /// precondition rejection.
-    pub fn is_fatal(&self) -> bool {
-        match self {
-            Self::Storage(_) | Self::Clock(_) | Self::Kernel(_) | Self::Stopped => true,
-            Self::UnknownHeader
-            | Self::NotConnected
-            | Self::InvalidHeader { .. }
-            | Self::NoBlock
-            | Self::NotSequential
-            | Self::InvalidBlock { .. }
-            | Self::Consensus { .. }
-            | Self::TipIsGenesis
-            | Self::NotEnoughWork(_) => false,
-        }
+    pub fn storage(reason: impl Into<String>) -> Self {
+        Self::Fatal(ChainFailure::Storage(reason.into()))
     }
 }
 
-/// Every call can also return `Storage` or `Stopped`, `store_headers` also `Clock`, and
-/// `connect_block` also `Kernel`: node failures. Every other error is a rejection that writes
-/// nothing.
+/// Every call can also return `Fatal`.
 pub trait Chain: Send + Sync {
     /// Headers in chain order, each extending the previous. Rejects if the last header's chain
     /// work is not greater than `min_chain_work`.

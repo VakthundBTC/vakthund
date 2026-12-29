@@ -1,21 +1,34 @@
+use std::sync::Arc;
+
 use bitcoin::block::Header;
 use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash, BlockHeight, OutPoint};
-use interfaces::chain::{Chain, ChainError, Coin, HeaderEntry, Tip, ValidatedHeaders};
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
-
-use crate::requests::{
-    BlockRequest, CoinRequest, ConnectBlockRequest, CriticalRequest, DisconnectTipRequest,
-    HeaderAtRequest, HeaderRequest, OrdinaryRequest, Request, StoreBlockRequest,
-    StoreHeadersRequest, TipRequest,
+use interfaces::chain::{
+    Chain, ChainError, ChainFailure, Coin, HeaderEntry, Tip, ValidatedHeaders,
 };
+use tokio::task;
 
-/// Sends each call to the queue of its pool and awaits the answer.
+use crate::handlers;
+use crate::state::State;
+
+/// Runs the handler of each call (`docs/modules/chain/README.md`, "Execution").
 #[derive(Clone)]
 pub struct ChainHandle {
-    pub(crate) ordinary: UnboundedSender<OrdinaryRequest>,
-    pub(crate) critical: UnboundedSender<CriticalRequest>,
+    pub(crate) state: Arc<State>,
+}
+
+impl ChainHandle {
+    /// Runs a handler that uses the store or validates a block on the blocking thread pool. The
+    /// handler runs to its end even if the caller stops waiting.
+    async fn run_blocking<T: Send + 'static>(
+        &self,
+        handler: impl FnOnce(&State) -> Result<T, ChainError> + Send + 'static,
+    ) -> Result<T, ChainError> {
+        let state = Arc::clone(&self.state);
+        task::spawn_blocking(move || handler(&state))
+            .await
+            .map_err(|_| ChainFailure::Stopped)?
+    }
 }
 
 impl Chain for ChainHandle {
@@ -24,90 +37,43 @@ impl Chain for ChainHandle {
         headers: Vec<Header>,
         min_chain_work: Option<Work>,
     ) -> Result<ValidatedHeaders, ChainError> {
-        let input = StoreHeadersRequest {
-            headers,
-            min_chain_work,
-        };
-        call(&self.ordinary, OrdinaryRequest::StoreHeaders, input).await
+        self.run_blocking(move |state| handlers::store_headers(state, &headers, min_chain_work))
+            .await
     }
 
     async fn header(&self, hash: BlockHash) -> Result<Option<HeaderEntry>, ChainError> {
-        call(
-            &self.ordinary,
-            OrdinaryRequest::Header,
-            HeaderRequest { hash },
-        )
-        .await
+        handlers::header(&self.state, hash)
     }
 
     async fn header_at(&self, height: BlockHeight) -> Result<Option<HeaderEntry>, ChainError> {
-        call(
-            &self.ordinary,
-            OrdinaryRequest::HeaderAt,
-            HeaderAtRequest { height },
-        )
-        .await
+        handlers::header_at(&self.state, height)
     }
 
     async fn store_block(&self, block: Block) -> Result<(), ChainError> {
-        call(
-            &self.ordinary,
-            OrdinaryRequest::StoreBlock,
-            StoreBlockRequest { block },
-        )
-        .await
+        self.run_blocking(move |state| handlers::store_block(state, &block))
+            .await
     }
 
     async fn connect_block(&self, hash: BlockHash) -> Result<Tip, ChainError> {
-        call(
-            &self.critical,
-            CriticalRequest::ConnectBlock,
-            ConnectBlockRequest { hash },
-        )
-        .await
+        self.run_blocking(move |state| handlers::connect_block(state, hash))
+            .await
     }
 
     async fn block(&self, hash: BlockHash) -> Result<Option<Block>, ChainError> {
-        call(
-            &self.ordinary,
-            OrdinaryRequest::Block,
-            BlockRequest { hash },
-        )
-        .await
+        self.run_blocking(move |state| handlers::block(state, hash))
+            .await
     }
 
     async fn tip(&self) -> Result<Tip, ChainError> {
-        call(&self.ordinary, OrdinaryRequest::Tip, TipRequest).await
+        handlers::tip(&self.state)
     }
 
     async fn disconnect_tip(&self) -> Result<Tip, ChainError> {
-        call(
-            &self.critical,
-            CriticalRequest::DisconnectTip,
-            DisconnectTipRequest,
-        )
-        .await
+        self.run_blocking(handlers::disconnect_tip).await
     }
 
     async fn coin(&self, outpoint: OutPoint) -> Result<Option<Coin>, ChainError> {
-        call(
-            &self.ordinary,
-            OrdinaryRequest::Coin,
-            CoinRequest { outpoint },
-        )
-        .await
+        self.run_blocking(move |state| handlers::coin(state, outpoint))
+            .await
     }
-}
-
-/// Wraps the input in its pool's request with `variant`, sends it and awaits the answer.
-async fn call<R, C, T>(
-    queue: &UnboundedSender<R>,
-    variant: fn(Request<C, T>) -> R,
-    input: C,
-) -> Result<T, ChainError> {
-    let (reply, answer) = oneshot::channel();
-    queue
-        .send(variant(Request { call: input, reply }))
-        .map_err(|_| ChainError::Stopped)?;
-    answer.await.map_err(|_| ChainError::Stopped)?
 }

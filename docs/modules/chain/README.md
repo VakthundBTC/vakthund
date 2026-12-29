@@ -157,9 +157,8 @@ commitment failures under the labels listed above.
 
 ## Interface
 
-Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` run one at a time in the
-critical pool; all other calls run one at a time in the ordinary pool, concurrently with the critical pool
-([execution](#execution)).
+Direct calls. In v0.1 the only caller is `block-sync`. `connect_block` and `disconnect_tip` MUST NOT overlap; all
+other calls may run concurrently ([execution](#execution)).
 
 ### Headers
 
@@ -182,11 +181,11 @@ A rejection (`not_connected`, `rejected`, `not_enough_work`) writes nothing.
 
 ### Blocks
 
-| Call            | Input      | Output                                                 |
-|-----------------|------------|--------------------------------------------------------|
-| `store_block`   | block      | `stored`, or `rejected {reason}`                       |
-| `connect_block` | block hash | new tip, or `rejected {reason}`                        |
-| `block`         | block hash | stored block, or not found                             |
+| Call            | Input      | Output                           |
+|-----------------|------------|----------------------------------|
+| `store_block`   | block      | `stored`, or `rejected {reason}` |
+| `connect_block` | block hash | new tip, or `rejected {reason}`  |
+| `block`         | block hash | stored block, or not found       |
 
 `store_block`:
 
@@ -219,20 +218,22 @@ A rejection (`not_connected`, `rejected`, `not_enough_work`) writes nothing.
 
 ## Execution
 
-Calls are served by two worker pools. Each pool is a set of workers receiving requests from one unbounded queue.
+Each call runs its handler directly.
 
-| Pool     | Calls                             | Workers |
-|----------|-----------------------------------|---------|
-| critical | `connect_block`, `disconnect_tip` | 1       |
-| ordinary | every other call                  | 1       |
+| Calls                                                                              | Run in                              |
+|------------------------------------------------------------------------------------|-------------------------------------|
+| `tip`, `header`, `header_at`                                                       | the caller's task, read from memory |
+| `store_headers`, `store_block`, `connect_block`, `disconnect_tip`, `block`, `coin` | the runtime's blocking thread pool  |
 
-A call sends its request to the queue of its pool and awaits the answer. A worker is an async task. It runs each
-handler in the runtime's blocking thread pool, because store reads and writes and validation block, and it takes the
-next request only after the handler finishes. So the single critical worker runs `connect_block` and `disconnect_tip`
-one at a time. Handlers never send requests to a queue; they call internal functions directly.
+Calls may run concurrently, except `connect_block` and `disconnect_tip`: they MUST NOT overlap with each other or with
+themselves. The caller MUST ensure it. Currently, the `block-sync` is the only module that calls them, and it
+awaits each call before it makes the next.
+
+A handler in the blocking thread pool runs to its end even if the caller stops waiting for it. So the caller MUST NOT
+abandon a `connect_block` or `disconnect_tip` call, for example with a timeout.
 
 A rejection (`rejected`, `not_connected`, not found) is an answer to the caller. Any other failure of a handler, such as
-a failed store read or write or a panic, is a node failure, and the node stops.
+a failed store read or write or a panic, is a node failure: it is returned to the caller, which MUST stop the node.
 
 ---
 

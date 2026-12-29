@@ -9,16 +9,12 @@ use interfaces::chain::ChainError;
 
 use crate::consensus::Consensus;
 use crate::handlers::StorageResultExt as _;
-use crate::requests::StoreBlockRequest;
 use crate::state::State;
 use crate::tables::{Blocks, Headers};
 
 /// `docs/modules/chain/README.md`, "Blocks": the checks, then one batch with the block and
 /// `has_block`, then the index.
-pub fn store_block(
-    state: &State,
-    StoreBlockRequest { block }: StoreBlockRequest,
-) -> Result<(), ChainError> {
+pub fn store_block(state: &State, block: &Block) -> Result<(), ChainError> {
     let hash = block.block_hash();
     // Not held during the checks, so they do not block the other calls.
     let height = state
@@ -26,7 +22,7 @@ pub fn store_block(
         .header(&hash)
         .ok_or(ChainError::UnknownHeader)?
         .height;
-    check_block(&state.consensus, &block, height)?;
+    check_block(&state.consensus, block, height)?;
     // Held across the write, so no other call sees the store and the index disagree.
     let mut index = state.write_index()?;
     let mut entry = index
@@ -38,7 +34,7 @@ pub fn store_block(
     }
     entry.has_block = true;
     let mut batch = state.store.batch();
-    batch.put::<Blocks>(&hash, &block).or_storage()?;
+    batch.put::<Blocks>(&hash, block).or_storage()?;
     batch.put::<Headers>(&hash, &entry).or_storage()?;
     batch.write().or_storage()?;
     index.insert_header(hash, entry);

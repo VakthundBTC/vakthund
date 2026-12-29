@@ -6,12 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bitcoin::block::{Header, HeaderExt as _};
 use bitcoin::pow::{CompactTargetExt as _, TargetExt as _, Work};
 use bitcoin::{BlockHash, BlockHeight, BlockMtp, CompactTarget, Target};
-use interfaces::chain::{ChainError, HeaderEntry, ValidatedHeaders};
+use interfaces::chain::{ChainError, ChainFailure, HeaderEntry, ValidatedHeaders};
 
 use crate::consensus::{Consensus, MAX_FUTURE_BLOCK_TIME, MAX_TIMEWARP, MEDIAN_TIME_SPAN};
 use crate::handlers::StorageResultExt as _;
 use crate::index::Index;
-use crate::requests::StoreHeadersRequest;
 use crate::state::State;
 use crate::tables::Headers;
 
@@ -20,20 +19,19 @@ use crate::tables::Headers;
 /// `has_block`. One batch, then the index.
 pub fn store_headers(
     state: &State,
-    StoreHeadersRequest {
-        headers,
-        min_chain_work,
-    }: StoreHeadersRequest,
+    headers: &[Header],
+    min_chain_work: Option<Work>,
 ) -> Result<ValidatedHeaders, ChainError> {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| ChainError::Clock(error.to_string()))?;
+        .map_err(|error| ChainFailure::Clock(error.to_string()))?;
     let now = i64::try_from(since_epoch.as_secs())
-        .map_err(|error| ChainError::Clock(error.to_string()))?;
+        .map_err(|error| ChainFailure::Clock(error.to_string()))?;
     let first = headers
         .first()
         .ok_or_else(|| ChainError::invalid_header(0, "no-headers"))?;
-    // Only the single ordinary worker writes headers, so a read lock is enough for validation.
+    // A read lock is enough for validation: headers are never removed, and those stored after it is
+    // released are skipped below.
     let (first_height, branch) = {
         let index = state.read_index()?;
         let parent = index
@@ -55,7 +53,7 @@ pub fn store_headers(
     let (last_height, last_chain_work) = branch
         .last()
         .map(|(_, last)| (last.height, last.chain_work))
-        .ok_or_else(|| ChainError::Storage("the branch is empty".into()))?;
+        .ok_or_else(|| ChainError::storage("the branch is empty"))?;
     if let Some(min_chain_work) = min_chain_work
         && last_chain_work <= min_chain_work
     {
@@ -148,7 +146,7 @@ impl<'a> HeaderValidationContext<'a> {
         self.branch
             .last()
             .map(|(_, entry)| entry)
-            .ok_or_else(|| ChainError::Storage("the branch is empty".into()))
+            .ok_or_else(|| ChainError::storage("the branch is empty"))
     }
 
     /// Bitcoin Core's `CheckBlockHeader` and `ContextualCheckBlockHeader`, in its order.
@@ -225,14 +223,14 @@ impl<'a> HeaderValidationContext<'a> {
                         || entry.height.to_u32().is_multiple_of(interval)
                         || entry.header.bits != pow_limit
                 })
-                .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
+                .ok_or_else(|| ChainError::storage("an ancestor of a header is missing"))?;
             return Ok(entry.header.bits);
         }
         // A retarget height is a positive multiple of the interval, so this cannot underflow.
         let first_height = BlockHeight::from_u32(parent.height.to_u32() - (interval - 1));
         let first = self
             .ancestor(first_height)
-            .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
+            .ok_or_else(|| ChainError::storage("an ancestor of a header is missing"))?;
         let timespan =
             i64::from(parent.header.time.to_u32()) - i64::from(first.header.time.to_u32());
         // BIP94 starts from the first header of the period: it cannot use the min-difficulty rule.
@@ -254,7 +252,7 @@ impl<'a> HeaderValidationContext<'a> {
         let time = i64::from(new_header.time.to_u32());
         let median_time_past = self
             .median_time_past()
-            .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
+            .ok_or_else(|| ChainError::storage("an ancestor of a header is missing"))?;
         if time <= i64::from(median_time_past.to_u32()) {
             return Err(ChainError::invalid_header(index, "time-too-old"));
         }

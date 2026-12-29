@@ -8,7 +8,11 @@ use interfaces::net::{Net, NetError};
 use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use net::NetManager;
 use node::config::Config;
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
+
+/// Threads for `spawn_blocking`, shared by the whole node
+const MAX_BLOCKING_THREADS: usize = 10;
 
 #[derive(Debug, thiserror::Error)]
 enum NodeError {
@@ -18,6 +22,8 @@ enum NodeError {
     NetCall(#[from] NetError),
     #[error("signal handler: {0}")]
     Signal(io::Error),
+    #[error("runtime: {0}")]
+    Runtime(io::Error),
 }
 
 /// Stands in for the block-sync queue until `block-sync` exists: prints the messages and drops
@@ -36,8 +42,7 @@ impl MessageQueue for PrintQueue {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let Some(path) = env::args_os().nth(1).map(PathBuf::from) else {
         eprintln!("usage: vakthund <config.toml>");
         return ExitCode::FAILURE;
@@ -49,13 +54,22 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(config).await {
+    match build_runtime().and_then(|runtime| runtime.block_on(run(config))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// One async thread runs every task of the node.
+fn build_runtime() -> Result<Runtime, NodeError> {
+    Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .build()
+        .map_err(NodeError::Runtime)
 }
 
 /// Runs until SIGINT or SIGTERM, or a node failure.

@@ -13,10 +13,10 @@ include both services. It takes those that have not failed permanently. It prefe
 Otherwise it takes the one whose temporary failure is the oldest. If there is none, it waits a second and looks again.
 
 A peer fails permanently when it sends invalid headers, a block rejected by `store_block`, or a block rejected by
-`connect_block`, and is never chosen again during this IBD. Every other failure is temporary: a request failed `sync_peer_attempts` times, or the peer
-disconnected ([failed requests](../modules/block-sync/state-machines.md#failed-requests)), or its chain is behind: no
-more chain work than `minimum_chain_work`. When the sync peer fails, `block-sync` chooses another one and continues
-from what is stored.
+`connect_block`, and is never chosen again during this IBD. Every other failure is temporary: a request failed
+`sync_peer_attempts` times, or the peer disconnected
+([failed requests](../modules/block-sync/state-machines.md#failed-requests)), or its chain is behind: no more chain work
+than `minimum_chain_work`. When the sync peer fails, `block-sync` chooses another one and continues from what is stored.
 
 ## Downloading headers
 

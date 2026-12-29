@@ -8,7 +8,7 @@ use bitcoin::block::HeaderExt as _;
 use bitcoin::constants::genesis_block;
 use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHeight, BlockMtp, Network};
-use interfaces::chain::{ChainError, HeaderEntry};
+use interfaces::chain::{ChainError, ChainFailure, HeaderEntry};
 use store::{Store, StoreError, Table};
 
 use crate::ChainConfig;
@@ -27,7 +27,7 @@ impl State {
     /// Opens the `chain` store under `<dir>/chain/` and loads the index. On the first start, when
     /// there is no tip yet, writes the genesis.
     pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, Error> {
-        let consensus = Consensus::new(network).ok_or(Error::UnsupportedNetwork(network))?;
+        let consensus = Consensus::new(network)?;
         let tables = [
             Coins::SPEC,
             Undo::SPEC,
@@ -49,11 +49,11 @@ impl State {
     }
 
     pub fn read_index(&self) -> Result<RwLockReadGuard<'_, Index>, ChainError> {
-        self.index.read().map_err(|_| ChainError::Stopped)
+        self.index.read().map_err(|_| ChainFailure::Stopped.into())
     }
 
     pub fn write_index(&self) -> Result<RwLockWriteGuard<'_, Index>, ChainError> {
-        self.index.write().map_err(|_| ChainError::Stopped)
+        self.index.write().map_err(|_| ChainFailure::Stopped.into())
     }
 }
 

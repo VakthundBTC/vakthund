@@ -72,5 +72,4 @@ blocks_per_request = 16    # blocks asked for in one get_blocks request
 |------------|---------------------------------------------------|
 | `main`     | `0x145ec036acc5ba740052af1a0`                     |
 | `testnet4` | `0xe346a558455ade8eca9`                           |
-| `signet`   | `0x1090e9dc1520`                                  |
 | `regtest`  | `0x0`                                             |
