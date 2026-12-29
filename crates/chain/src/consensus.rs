@@ -8,9 +8,9 @@ use bitcoinkernel::ScriptVerificationFlags;
 /// Bitcoin Core's `MedianTimeSpan`.
 pub const MEDIAN_TIME_SPAN: usize = 11;
 /// Bitcoin Core's `MAX_FUTURE_BLOCK_TIME`, in seconds.
-pub const MAX_FUTURE_BLOCK_TIME: i64 = 2 * 60 * 60;
+pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
 /// Bitcoin Core's `MAX_TIMEWARP` of BIP94, in seconds.
-pub const MAX_TIMEWARP: i64 = 600;
+pub const MAX_TIMEWARP: u64 = 600;
 /// Bitcoin Core's `COINBASE_MATURITY`, in blocks: the same on every network.
 pub const COINBASE_MATURITY: u32 = 100;
 /// Bitcoin Core's `BIP34_IMPLIES_BIP30_LIMIT`: BIP30 is enforced unconditionally from this height.
