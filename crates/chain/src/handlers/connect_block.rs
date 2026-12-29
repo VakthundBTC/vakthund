@@ -20,7 +20,7 @@ use bitcoinkernel::{KernelError, ScriptVerificationFlags, ScriptVerifyError};
 use interfaces::chain::{ChainError, ChainFailure, Coin, HeaderEntry, Tip};
 use store::{Batch, Store};
 
-use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, MAX_SCRIPT_SIZE};
+use crate::consensus::{BIP30_REACTIVATION_HEIGHT, COINBASE_MATURITY, Consensus, MAX_SCRIPT_SIZE};
 use crate::handlers::{StorageResultExt as _, read};
 use crate::state::State;
 use crate::tables::{Active, ActiveEntry, Coins, Meta, MetaKey, TipRecord, Undo};
@@ -31,7 +31,7 @@ const PARALLEL_VERIFY_MIN_TXS: usize = 16;
 /// `docs/modules/chain/README.md`, "Blocks" (`connect_block`).
 pub fn connect_block(state: &State, hash: BlockHash) -> Result<Tip, ChainError> {
     let block = BlockToConnect::load(state, hash)?;
-    let prepared = BlockValidationContext::new(state, &block).validate()?;
+    let prepared = BlockValidationContext::new(state, &block)?.validate()?;
     verify_block_scripts(&block, &prepared)?;
     commit_block(state, &block, &prepared)
 }
@@ -50,53 +50,33 @@ impl BlockToConnect {
     fn load(state: &State, hash: BlockHash) -> Result<Self, ChainError> {
         // Only `connect_block` and `disconnect_tip` mutate the active chain, and the caller never
         // overlaps them, so the tip and parent MTP read here stay valid until commit.
-        let (entry, parent_mtp, enforce_bip30) = state.with_index(|index| {
-            let entry = index
-                .header(&hash)
-                .cloned()
-                .ok_or(ChainError::UnknownHeader)?;
-            if !entry.has_block {
-                return Err(ChainError::NoBlock);
-            }
-            let tip = index.tip()?;
+        let entry = read::header(state, hash)?.ok_or(ChainError::UnknownHeader)?;
+        if !entry.has_block {
+            return Err(ChainError::NoBlock);
+        }
 
-            if entry.header.prev_blockhash != tip.hash {
-                return Err(ChainError::NotSequential);
-            }
-            let parent_mtp = index
-                .active_entry(tip.height)
-                .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
-                .median_time_past;
-            let enforce_bip30 = if state.consensus.is_bip30_exception(entry.height, hash) {
-                false
-            } else if entry.height >= BIP30_REACTIVATION_HEIGHT {
-                true
-            } else {
-                // Core skips BIP30 only when the BIP34 activation block is an active ancestor (so
-                // `height > bip34_height` on mainnet). Testnet4 and regtest have no BIP34 hash and
-                // always enforce BIP30.
-                !state.consensus.bip34_hash.is_some_and(|bip34_hash| {
-                    index.is_active(bip34_hash, state.consensus.params.bip34_height)
-                })
-            };
-            Ok((entry, parent_mtp, enforce_bip30))
-        })?;
+        let tip = read::tip(state)?;
+        if entry.header.prev_blockhash != tip.hash {
+            return Err(ChainError::NotSequential);
+        }
 
         let block = read::block(state, hash)?
             .ok_or_else(|| ChainError::storage("header has_block is true but block is missing"))?;
-
         if block.block_hash() != hash {
             return Err(ChainError::storage("stored block hash does not match key"));
         }
 
-        let script_flags = state.consensus.script_flags(entry.height, hash);
+        let height = entry.height;
+
         Ok(Self {
             hash,
             entry,
             block,
-            parent_mtp,
-            enforce_bip30,
-            script_flags,
+            parent_mtp: read::active_entry(state, tip.height)?
+                .ok_or_else(|| ChainError::storage("the tip has no active entry"))?
+                .median_time_past,
+            enforce_bip30: enforce_bip30(state, &state.consensus, height, hash)?,
+            script_flags: state.consensus.script_flags(height, hash),
         })
     }
 
@@ -107,6 +87,34 @@ impl BlockToConnect {
     fn transactions(&self) -> &[Transaction] {
         self.block.as_parts().1
     }
+}
+
+fn enforce_bip30(
+    state: &State,
+    consensus: &Consensus,
+    height: BlockHeight,
+    hash: BlockHash,
+) -> Result<bool, ChainError> {
+    if consensus.is_bip30_exception(height, hash) {
+        return Ok(false);
+    }
+
+    if height >= BIP30_REACTIVATION_HEIGHT {
+        return Ok(true);
+    }
+    // Core skips BIP30 only when the BIP34 activation block is an active ancestor (so
+    // `height > bip34_height` on mainnet). Testnet4 and regtest have no BIP34 hash and
+    // always enforce BIP30.
+
+    let Some(bip34_hash) = consensus.bip34_hash else {
+        return Ok(true);
+    };
+
+    Ok(!read::is_active(
+        state,
+        bip34_hash,
+        consensus.params.bip34_height,
+    )?)
 }
 
 enum CoinChange {
@@ -160,6 +168,7 @@ impl<'a> CoinsView<'a> {
             if output.script_pubkey.is_op_return() || output.script_pubkey.len() > MAX_SCRIPT_SIZE {
                 continue;
             }
+
             self.changes.insert(
                 OutPoint { txid, vout },
                 CoinChange::Created(Coin {
@@ -208,13 +217,19 @@ struct BlockValidationContext<'a> {
 }
 
 impl<'a> BlockValidationContext<'a> {
-    fn new(state: &'a State, block: &'a BlockToConnect) -> Self {
+    fn new(state: &'a State, block: &'a BlockToConnect) -> Result<Self, ChainError> {
         let has_p2sh = (block.script_flags & bitcoinkernel::VERIFY_P2SH) != 0;
         let has_witness = (block.script_flags & bitcoinkernel::VERIFY_WITNESS) != 0;
-        // P2SH and WITNESS are always enabled together (neither only on block 170,060).
-        debug_assert_eq!(has_p2sh, has_witness);
+        if has_p2sh ^ has_witness {
+            return Err(ChainError::Fatal(ChainFailure::Kernel(
+                "P2SH and WITNESS are always enabled together (neither only on block 170,060)"
+                    .into(),
+            )));
+        }
+
         let non_coinbase_len = block.transactions().len().saturating_sub(1);
-        Self {
+
+        Ok(Self {
             state,
             block,
             coins: CoinsView::new(&state.store),
@@ -223,7 +238,7 @@ impl<'a> BlockValidationContext<'a> {
             total_sigop_cost: 0,
             total_fees: Amount::ZERO,
             count_p2sh_and_witness: has_p2sh && has_witness,
-        }
+        })
     }
 
     /// Runs contextual and UTXO checks in Bitcoin Core's order (`ContextualCheckBlock`, then
@@ -248,6 +263,7 @@ impl<'a> BlockValidationContext<'a> {
             let tx_index = offset + 1;
             self.apply_transaction(tx_index, tx, txids[tx_index])?;
         }
+
         self.check_coinbase_reward(coinbase)?;
 
         Ok(PreparedBlock {
@@ -265,11 +281,13 @@ impl<'a> BlockValidationContext<'a> {
         } else {
             self.block.entry.header.time.to_u32()
         };
+
         for tx in transactions {
             if !is_final_tx(tx, height, cutoff) {
                 return Err(ChainError::consensus("bad-txns-nonfinal"));
             }
         }
+
         Ok(())
     }
 
@@ -279,15 +297,19 @@ impl<'a> BlockValidationContext<'a> {
         if height < self.state.consensus.params.bip34_height {
             return Ok(());
         }
+
         let mut expected = ScriptSigBuf::new();
         expected.push_int_unchecked(i64::from(height.to_u32()));
+
         let matches = coinbase
             .inputs
             .first()
             .is_some_and(|input| input.script_sig.as_bytes().starts_with(expected.as_bytes()));
+
         if !matches {
             return Err(ChainError::consensus("bad-cb-height"));
         }
+
         Ok(())
     }
 
@@ -324,7 +346,7 @@ impl<'a> BlockValidationContext<'a> {
             .checked_add(tx_fee)
             .ok_or_else(|| ChainError::consensus("bad-txns-accumulated-fee-outofrange"))?;
         self.check_bip68(tx, &spent_coins)?;
-        self.count_tx_sigops(tx, &spent_coins)?;
+        self.check_tx_sigops(tx, &spent_coins)?;
         self.record_transaction(tx_index, tx, txid, spent_coins);
         Ok(())
     }
@@ -350,26 +372,32 @@ impl<'a> BlockValidationContext<'a> {
         spent_coins: &[Coin],
     ) -> Result<Amount, ChainError> {
         let height = self.block.height();
+
         let mut value_in = Amount::ZERO;
+
         for coin in spent_coins {
             let age = height
                 .to_u32()
                 .checked_sub(coin.height.to_u32())
                 .ok_or_else(|| ChainError::storage("spent coin height exceeds candidate height"))?;
+
             if coin.is_coinbase && age < COINBASE_MATURITY {
                 return Err(ChainError::consensus(
                     "bad-txns-premature-spend-of-coinbase",
                 ));
             }
+
             value_in = value_in
                 .checked_add(coin.output.amount)
                 .ok_or_else(|| ChainError::consensus("bad-txns-inputvalues-outofrange"))?;
         }
+
         let value_out = tx
             .outputs
             .iter()
             .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.amount))
             .ok_or_else(|| ChainError::consensus("bad-txns-txouttotal-toolarge"))?;
+
         value_in
             .checked_sub(value_out)
             .ok_or_else(|| ChainError::consensus("bad-txns-in-belowout"))
@@ -381,10 +409,12 @@ impl<'a> BlockValidationContext<'a> {
         if height < self.state.consensus.csv_height || tx.version < Version::TWO {
             return Ok(());
         }
+
         for (input, coin) in tx.inputs.iter().zip(spent_coins) {
             let Some(lock) = input.sequence.to_relative_lock_time() else {
                 continue;
             };
+
             match lock {
                 relative::LockTime::Blocks(blocks) => {
                     // `min_height` is the last invalid block height, as in Bitcoin Core.
@@ -409,34 +439,42 @@ impl<'a> BlockValidationContext<'a> {
                 }
             }
         }
+
         Ok(())
     }
 
-    fn count_tx_sigops(
+    fn check_tx_sigops(
         &mut self,
         tx: &Transaction,
         spent_coins: &[Coin],
     ) -> Result<(), ChainError> {
-        let cost = if !self.count_p2sh_and_witness {
-            tx.total_sigop_cost(|_| None)
-        } else if tx.inputs.len() <= 16 {
-            tx.total_sigop_cost(|outpoint| {
+        let cost = self.tx_sigops(tx, spent_coins);
+        self.add_sigops(cost)
+    }
+
+    fn tx_sigops(&self, tx: &Transaction, spent_coins: &[Coin]) -> usize {
+        if !self.count_p2sh_and_witness {
+            return tx.total_sigop_cost(|_| None);
+        }
+
+        if tx.inputs.len() <= 16 {
+            return tx.total_sigop_cost(|outpoint| {
                 tx.inputs
                     .iter()
                     .zip(spent_coins)
                     .find(|(input, _)| &input.previous_output == outpoint)
                     .map(|(_, coin)| coin.output.clone())
-            })
-        } else {
-            let prevouts: HashMap<OutPoint, &TxOut> = tx
-                .inputs
-                .iter()
-                .zip(spent_coins)
-                .map(|(input, coin)| (input.previous_output, &coin.output))
-                .collect();
-            tx.total_sigop_cost(|outpoint| prevouts.get(outpoint).copied().cloned())
-        };
-        self.add_sigops(cost)
+            });
+        }
+
+        let prevouts: HashMap<OutPoint, &TxOut> = tx
+            .inputs
+            .iter()
+            .zip(spent_coins)
+            .map(|(input, coin)| (input.previous_output, &coin.output))
+            .collect();
+
+        tx.total_sigop_cost(|outpoint| prevouts.get(outpoint).copied().cloned())
     }
 
     fn add_sigops(&mut self, cost: usize) -> Result<(), ChainError> {
@@ -459,10 +497,12 @@ impl<'a> BlockValidationContext<'a> {
             self.coins.spend(input.previous_output);
             self.undo.push(coin);
         }
+
         self.script_jobs.push(ScriptJob {
             tx_index,
             spent_coins: start..self.undo.len(),
         });
+
         self.coins.add_outputs(tx, txid, self.block.height(), false);
     }
 
@@ -472,12 +512,15 @@ impl<'a> BlockValidationContext<'a> {
             .consensus
             .block_subsidy(self.block.height())
             .saturating_add(self.total_fees.to_sat());
+
         let coinbase_value = coinbase.outputs.iter().fold(0u64, |sum, output| {
             sum.saturating_add(output.amount.to_sat())
         });
+
         if coinbase_value > max_reward {
             return Err(ChainError::consensus("bad-cb-amount"));
         }
+
         Ok(())
     }
 }
@@ -486,6 +529,7 @@ fn is_final_tx(tx: &Transaction, height: BlockHeight, lock_time_cutoff: u32) -> 
     if !tx.is_lock_time_enabled() {
         return true;
     }
+
     match tx.lock_time {
         absolute::LockTime::Blocks(lock_height) => lock_height.to_u32() < height.to_u32(),
         absolute::LockTime::Seconds(lock_time) => lock_time.to_u32() < lock_time_cutoff,
@@ -506,6 +550,7 @@ fn verify_block_scripts(
     let workers = thread::available_parallelism()
         .map_or(1, |count| count.get().saturating_sub(1).max(1))
         .min(jobs.len());
+
     if workers <= 1 || jobs.len() < PARALLEL_VERIFY_MIN_TXS {
         for job in jobs {
             verify_transaction_scripts(
@@ -514,6 +559,7 @@ fn verify_block_scripts(
                 flags,
             )?;
         }
+
         return Ok(());
     }
 
@@ -525,15 +571,18 @@ fn verify_block_scripts(
             if failed.load(Ordering::Relaxed) {
                 return Ok(());
             }
+
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(job) = jobs.get(index) else {
                 return Ok(());
             };
+
             let result = verify_transaction_scripts(
                 &transactions[job.tx_index],
                 &prepared.undo[job.spent_coins.clone()],
                 flags,
             );
+
             if let Err(error) = result {
                 failed.store(true, Ordering::Relaxed);
                 return Err(error);

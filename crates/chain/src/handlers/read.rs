@@ -25,6 +25,10 @@ pub fn active_entry(state: &State, height: BlockHeight) -> Result<Option<ActiveE
     state.with_index(|index| Ok(index.active_entry(height)))
 }
 
+pub fn is_active(state: &State, hash: BlockHash, height: BlockHeight) -> Result<bool, ChainError> {
+    state.with_index(|index| Ok(index.is_active(hash, height)))
+}
+
 pub fn tip(state: &State) -> Result<Tip, ChainError> {
     state.with_index(|index| index.tip())
 }
