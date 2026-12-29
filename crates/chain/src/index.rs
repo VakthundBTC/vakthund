@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bitcoin::{BlockHash, BlockHeight, BlockMtp, BlockTime};
-use interfaces::chain::{HeaderEntry, Tip};
+use interfaces::chain::{ChainError, HeaderEntry, Tip};
 use store::{Store, StoreError};
 
 use crate::consensus::MEDIAN_TIME_SPAN;
@@ -80,12 +80,19 @@ impl Index {
         self.header(&self.active.get(position)?.hash)
     }
 
-    /// `None` only if the store is inconsistent: the genesis and its header are always there.
-    pub fn tip(&self) -> Option<Tip> {
-        let hash = self.active.last()?.hash;
-        let entry = self.header(&hash)?;
-        Some(Tip {
-            hash,
+    /// `Err` only if the store is inconsistent: the genesis and its header are always there.
+    pub fn tip(&self) -> Result<Tip, ChainError> {
+        let active = self
+            .active
+            .last()
+            .ok_or_else(|| ChainError::storage("the index has no tip"))?;
+
+        let entry = self
+            .header(&active.hash)
+            .ok_or_else(|| ChainError::storage("the index has no header for tip"))?;
+
+        Ok(Tip {
+            hash: active.hash,
             height: entry.height,
             chain_work: entry.chain_work,
         })

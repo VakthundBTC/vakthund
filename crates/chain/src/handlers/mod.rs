@@ -18,11 +18,11 @@ pub use store_block::store_block;
 pub use store_headers::store_headers;
 
 pub(super) trait StorageResultExt<T> {
-    fn or_storage(self) -> Result<T, ChainError>;
+    fn or_storage_err(self) -> Result<T, ChainError>;
 }
 
 impl<T, E: Display> StorageResultExt<T> for Result<T, E> {
-    fn or_storage(self) -> Result<T, ChainError> {
+    fn or_storage_err(self) -> Result<T, ChainError> {
         self.map_err(|error| ChainError::storage(error.to_string()))
     }
 }

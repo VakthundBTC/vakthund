@@ -22,36 +22,38 @@ pub fn store_headers(
     headers: &[Header],
     min_chain_work: Option<Work>,
 ) -> Result<ValidatedHeaders, ChainError> {
-    let branch = {
-        // A read lock is enough for validation: headers are never removed, and those stored after
-        // it is released are skipped below.
-        let index = state.read_index()?;
-        validate_headers(&state.consensus, &index, headers)
-    }?;
+    // A read lock is enough for validation: headers are never removed, and those stored after it
+    // is released are skipped below.
+    let branch = state.with_index(|index| validate_headers(&state.consensus, index, headers))?;
 
     let result = validate_last_chain_work(&branch, headers.len(), min_chain_work)?;
 
     if branch.len() > 1 {
-        // Held across the write, so no other call sees the store and the index disagree.
-        let mut index = state.write_index()?;
-        // Skip any header stored concurrently after the read lock was released, so `has_block` is
-        // never overwritten with `false`.
-        let new_entries: Vec<(BlockHash, HeaderEntry)> = branch
-            .into_iter()
-            .skip(1)
-            .filter(|(hash, _)| index.header(hash).is_none())
-            .collect();
+        state.with_index_mut(|index| {
+            // Skip any header stored concurrently after the read lock was released, so `has_block`
+            // is never overwritten with `false`.
+            let new_entries: Vec<(BlockHash, HeaderEntry)> = branch
+                .into_iter()
+                .skip(1)
+                .filter(|(hash, _)| index.header(hash).is_none())
+                .collect();
 
-        if !new_entries.is_empty() {
+            if new_entries.is_empty() {
+                return Ok(());
+            }
+
             let mut batch = state.store.batch();
             for (hash, entry) in &new_entries {
-                batch.put::<Headers>(hash, entry).or_storage()?;
+                batch.put::<Headers>(hash, entry).or_storage_err()?;
             }
-            batch.write().or_storage()?;
+            batch.write().or_storage_err()?;
+
             for (hash, entry) in new_entries {
                 index.insert_header(hash, entry);
             }
-        }
+
+            Ok(())
+        })?;
     }
 
     Ok(result)
