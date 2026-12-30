@@ -9,7 +9,7 @@ use bitcoin::{BlockHash, BlockHeight};
 use bitcoin_p2p_messages::message::{HeadersMessage, InventoryPayload};
 use bitcoin_p2p_messages::message_blockdata::Inventory;
 use interfaces::chain::{Chain, ChainError};
-use interfaces::net::{Net, PeerId};
+use interfaces::net::{Command, Net, PeerId};
 use interfaces::queue::RoutedMessage;
 
 use crate::context::{Context, ContextHolder};
@@ -104,9 +104,9 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
     }
 
     async fn announced(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
-        match message.command.as_ref() {
-            "headers" => self.announced_headers(message).await,
-            "inv" => self.announced_block_hash(message).await,
+        match message.command {
+            Command::Headers => self.announced_headers(message).await,
+            Command::Inv => self.announced_block_hash(message).await,
             _ => Ok(Outcome::Event(Event::AnnouncementDropped)),
         }
     }

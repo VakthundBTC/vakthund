@@ -8,6 +8,31 @@ use bitcoin::block::Header;
 use bitcoin::{Block, BlockHash};
 use bitcoin_p2p_messages::ServiceFlags;
 
+/// Commands recognized by `net` (`docs/modules/net/README.md`, "Routing table").
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "lowercase")]
+pub enum Command {
+    Version,
+    Verack,
+    SendHeaders,
+    Ping,
+    Pong,
+    Headers,
+    Block,
+    Inv,
+    NotFound,
+    GetHeaders,
+    GetData,
+}
+
+impl Command {
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+}
+
 /// Derived by `net` from the peer's address, so it stays the same across restarts. Shown as 16
 /// hex digits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

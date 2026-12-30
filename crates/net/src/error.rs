@@ -1,13 +1,12 @@
 use bitcoin_p2p_messages::message::CommandStringError;
 
 use bitcoin_p2p_messages::{Magic, UnknownNetworkError};
-use interfaces::net::NetError;
+use interfaces::net::{Command, NetError};
 use interfaces::queue::QueueError;
 use store::StoreError;
 
 use crate::connection::CONNECT_TIMEOUT;
 use crate::ping::PONG_TIMEOUT;
-use crate::routing::Command;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -23,7 +22,7 @@ pub enum Error {
     TooLong(usize),
     #[error("checksum does not match the payload")]
     Checksum,
-    #[error("undecodable {} payload: {reason}", .command.name())]
+    #[error("undecodable {command} payload: {reason}")]
     Payload { command: Command, reason: String },
     #[error("connection flow did not complete in {:?}", CONNECT_TIMEOUT)]
     ConnectTimeout,
