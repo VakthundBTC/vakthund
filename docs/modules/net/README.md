@@ -58,14 +58,11 @@ Connect TCP -> Exchange features (version, verack) -> Peer connected -> sendhead
    protocol version and user agent.
 3. After both `verack`s, `net` sets the peer's state to `connected`. Messages of other modules are sent only to
    `connected` peers, so they never reach a peer before the handshake is complete.
-4. `net` sends `sendheaders`.
+4. `net` sends `sendheaders` ([BIP 130](https://bips.dev/130/), empty payload) to express a preference for
+   `headers`. It accepts block announcements through both `headers` and `inv`.
 
 If the flow, the TCP connection included, does not complete within 60 seconds, or the TCP connection fails, `net`
 disconnects, the peer's state becomes `known`, and `net` [reconnects](#peers) after `reconnect_delay_secs`.
-
-The last step of the flow: `net` sends `sendheaders` (BIP130, empty payload). From then on the peer announces a new
-block with a `headers` message carrying the block's header, instead of an `inv` carrying only its hash. A peer still
-announces with `inv` when it has more than 8 blocks to announce or does not yet know which blocks the node has.
 
 ---
 
@@ -82,11 +79,12 @@ becomes `known`, and `net` [reconnects](#peers) after `reconnect_delay_secs`.
 
 Each message type (command) is bound to exactly one module. A message of that type is only sent by that module and only
 delivered to that module ([routing table](#routing-table)). In v0.1 `block-sync` is the only module besides `net` that
-needs messages from peers: the answers to its [requests](#requests), and header announcements.
+needs messages from peers: the answers to its [requests](#requests), and block announcements.
 
 `net` reads the message header of the v1 transport: network magic, command, payload length, checksum. It decodes the
 payloads of `ping`, `pong`, the [connection flow](#connection-flow), and of `headers`, `block` and `notfound`, which
-answer [requests](#requests). Header announcements are passed to `block-sync` as raw bytes.
+can answer [requests](#requests). It also decodes `inv` to filter block inventory. Announcements reach
+`block-sync` as encoded payloads.
 
 A message is invalid when the magic is wrong, the checksum does not match, or the payload length exceeds 4 000 000
 bytes (Core's `MAX_PROTOCOL_MESSAGE_LENGTH`). A payload that `net` decodes and that cannot be decoded is invalid as
@@ -127,13 +125,14 @@ P2P messages carry no request id: the answer is recognised by the peer it comes 
 | `ping`, `pong`                                     | `net`                                         |
 | `version`, `verack`, `sendheaders`                 | `net`                                         |
 | `headers`, `block`, `notfound` answering a request | the waiting [request](#requests)              |
-| `headers` answering no request                     | the `block-sync` queue: a header announcement |
-| *every other message*, `inv` included              | dropped in v0.1                               |
+| `headers` answering no request                     | the `block-sync` queue                         |
+| `inv` containing at least one `MSG_BLOCK`          | the `block-sync` queue                         |
+| *every other message*, including other `inv`       | dropped in v0.1                               |
 
-A header announcement is pushed as `{peer, command, payload}` to the `block-sync` queue. A full queue is a node failure:
-the node stops ([queue](../block-sync/state-machines.md#queue)). `inv` announcements are dropped: a peer announces with
-`inv` only before `sendheaders` takes effect or for more than 8 blocks at once, and its next `headers` announcement
-catches up.
+For `inv`, `net` keeps only `MSG_BLOCK` entries in their original order. It drops empty results, re-encodes
+mixed inventory and forwards block-only payloads unchanged. Each announcement enters the queue once as
+`{peer, command, payload}`. The [standard machine](../block-sync/state-machines.md#idle) selects the block hash
+to follow. A full queue stops the node ([queue](../block-sync/state-machines.md#queue)).
 
 ---
 

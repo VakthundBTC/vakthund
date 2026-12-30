@@ -14,7 +14,7 @@ flowchart LR
         q[["block-sync queue"]]
     end
     peers <-- " TCP " --> net
-    net -- " header announcements " --> q
+    net -- " block announcements " --> q
     q --> bs
     bs == " peers CRUD, requests " ==> net
     bs == " headers / blocks / tip CRUD,<br/>validation " ==> chain
@@ -22,11 +22,11 @@ flowchart LR
 
 | Interaction                                                | Kind            | Direction              |
 |------------------------------------------------------------|-----------------|------------------------|
-| Header announcements                                       | in-memory queue | `net` → `block-sync`   |
+| Block announcements                                        | in-memory queue | `net` → `block-sync`   |
 | Peers CRUD, requests to a peer that return its answer      | direct call     | `block-sync` → `net`   |
 | Header and block validation, CRUD for tip, headers, blocks | direct call     | `block-sync` → `chain` |
 
-`chain` calls no other module. `net` calls no other module; it only pushes header announcements into the `block-sync`
+`chain` calls no other module. `net` calls no other module; it only pushes block announcements into the `block-sync`
 queue.
 
 Queues between modules are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the

@@ -1,4 +1,4 @@
-//! The queue of header announcements (`docs/modules/block-sync/state-machines.md`, "Queue").
+//! The queue of block announcements (`docs/modules/block-sync/state-machines.md`, "Queue").
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

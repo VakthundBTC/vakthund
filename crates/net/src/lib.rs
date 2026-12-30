@@ -8,7 +8,6 @@ mod manager;
 mod peer_list;
 mod ping;
 mod requests;
-mod routing;
 
 pub use config::NetConfig;
 pub use error::Error;
