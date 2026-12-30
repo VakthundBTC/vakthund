@@ -59,19 +59,24 @@ the LCA is found by walking back from H once the headers are stored
 
 ### Flow
 
-So, imagine we received a header from a peer. After validation (if successful) we have to find its theoretical height.
-We first try searching its parent in the `headers` table. If the entry exists, we will obtain all information we may
-need (i.e. height), and the LCA is found locally: walking back from the parent with `chain.header` until a header of
-the active chain. Otherwise, we start searching the last common ancestor (LCA) with the peer.
+A peer can announce blocks by sending their headers (`headers`) or their hashes (`inv`). In either case,
+`block-sync` uses the announcement to select a target block hash H and decide whether to request headers
+from the peer.
 
-The `inv` payload from `net` contains only block hashes. The machine scans backwards for the last `MSG_BLOCK` it can
-follow, skipping known invalid blocks and stored headers with no more work than the tip. If none qualifies, it
-drops the announcement. Otherwise it uses the selected hash as H and starts the same search as for a `headers`
-announcement with an unknown parent (`HeadersRequired`).
+- **`headers`** carries a sequence of block headers. H is the hash of the last header. The machine looks up the
+  parent of the first header with `chain.header`. If the parent is stored, `chain` can derive the heights of the
+  announced headers from the parent's height. After `chain` validates and stores the headers, the machine walks
+  back from H to find the last common ancestor (LCA) with the active chain. If the parent is missing, the machine
+  emits `HeadersRequired`.
+- **`inv`** contains only block hashes after filtering by `net`. The diagram shows the common case of a single
+  new block. If the announcement contains several hashes, the machine checks them from last to first. It skips
+  known invalid blocks and uses `chain.header` to find the first hash whose header is missing or whose stored
+  chain work exceeds the tip's. That hash becomes H and the machine emits `HeadersRequired`. If no hash qualifies,
+  the machine drops the announcement.
 
-The LCA search is a loop of `net.get_headers` requests to the peer that announced H. The first request carries a full
-locator of the active chain, each next request a locator consisting of the last header received; every request carries
-`hash_stop = H`. After each `headers` answer:
+On `HeadersRequired`, the machine searches for the LCA by sending `net.get_headers` requests to the peer that
+announced H. The first request carries a full locator of the active chain. Each subsequent request uses only the
+hash of the last header received as its locator. Every request carries `hash_stop = H`. After each `headers` answer:
 
 - if the answer has 2000 headers and does not end with H, the search continues with the next request;
 - if the answer ends with H, the search is complete: the collected headers are `LCA + 1 ... H`;
@@ -88,10 +93,11 @@ sequenceDiagram
     participant N as net
     participant BS as block-sync
     participant C as chain
-    alt Block inventory
+    alt Block announced by hash H
         P -) N: inv
         N -) BS: queue block inventory
-        Note over BS: select target H
+        BS ->> C: chain.header(H)
+        C -->> BS: not found
     else Headers ending at H with an unknown parent
         P -) N: headers
         N -) BS: queue headers
