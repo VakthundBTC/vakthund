@@ -202,10 +202,10 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 
 ### BlocksDownload
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes up to the next `blocks_per_request` blocks of the candidate after the tip, requests the ones whose `chain.header` does not have `has_block` via `net.get_blocks` and stores each with `chain.store_block`, and connects the batch in height order with `chain.connect_block`. |
-| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. `store_block` rejected: a permanent failure, `SyncPeerFailed` (the block hash is not added to `invalid_blocks`). `connect_block` rejected by consensus: the block is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`. |
+| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. `store_block` rejected: a permanent failure, `SyncPeerFailed` (the block hash is not added to `invalid_blocks`). `connect_block` rejected by consensus: the block is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                  |
 
 ---
 
@@ -278,9 +278,9 @@ When the headers are complete (the announced headers in Idle, or the last answer
 
 ### DownloadBlocks
 
-| Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                                                      |
-|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                                                           |
+| Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                     |
 | Emits       | `MoreBlocks` when blocks remain. `ModeChange` to reorg mode, with the LCA and the candidate's blocks after it, when every block is stored. `CandidateDropped` when `store_block` rejects a block (without adding it to `invalid_blocks`) or when the request failed. |
 
 ---
@@ -309,25 +309,24 @@ stateDiagram-v2
     ConnectOldBlocks --> [*]: ModeChange
 ```
 
-| Event               | Emitted by                                                  | When                                                                                                   |
-|---------------------|-------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
-| `Fork`              | Start                                                       | k > 0: the tip is not the LCA; the old blocks are recorded                                             |
-| `Append`            | Start                                                       | k = 0: the tip is the LCA                                                                              |
-| `MoreBlocks`        | RevertOldBlocks, ConnectNewBlocks, RevertNewBlocks, ConnectOldBlocks | one block was connected or disconnected, and blocks remain for this state                      |
-| `OldBlocksReverted` | RevertOldBlocks                                             | the tip is the LCA                                                                                     |
-| `BlockRejected`     | ConnectNewBlocks                                            | `connect_block` rejected a block by consensus, which is added to the [invalid blocks](#invalid-blocks) |
-| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                 | the tip is the LCA again                                                                               |
-| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks | the reorg has ended, connected or rolled back: to standard mode                                        |
+| Event               | Emitted by                                                           | When                                                                                                   |
+|---------------------|----------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
+| `Fork`              | Start                                                                | k > 0: the tip is not the LCA; the old blocks are recorded                                             |
+| `Append`            | Start                                                                | k = 0: the tip is the LCA                                                                              |
+| `MoreBlocks`        | RevertOldBlocks, ConnectNewBlocks, RevertNewBlocks, ConnectOldBlocks | one block was connected or disconnected, and blocks remain for this state                              |
+| `OldBlocksReverted` | RevertOldBlocks                                                      | the tip is the LCA                                                                                     |
+| `BlockRejected`     | ConnectNewBlocks                                                     | `connect_block` rejected a block by consensus, which is added to the [invalid blocks](#invalid-blocks) |
+| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                          | the tip is the LCA again                                                                               |
+| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks          | the reorg has ended, connected or rolled back: to standard mode                                        |
 
 The machine keeps, in every state:
 
 | Data       | What it is                                                                                             |
 |------------|--------------------------------------------------------------------------------------------------------|
 | LCA        | the block of the active chain where the candidate leaves it; given by `ModeChange`                     |
-| new blocks | the candidate's blocks after the LCA, in height order; given by `ModeChange`                           |
+| new blocks | the candidate's blocks after the LCA still to connect, in height order; given by `ModeChange`          |
 | k          | tip − height(LCA), computed in Start                                                                   |
 | old blocks | the active chain's blocks after the LCA, in height order; recorded in Start when k > 0, for a rollback |
-| next block | cursor into `new blocks` (in ConnectNewBlocks) or `old blocks` (in ConnectOldBlocks)                   |
 
 ### Start
 
@@ -338,31 +337,31 @@ The machine keeps, in every state:
 
 ### RevertOldBlocks
 
-| Holds       | —                                                                                              |
-|-------------|------------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.disconnect_tip` once.                                                             |
-| Emits       | `OldBlocksReverted` when the resulting tip is the LCA; `MoreBlocks` otherwise.                 |
+| Holds       | —                                                                              |
+|-------------|--------------------------------------------------------------------------------|
+| On entering | Calls `chain.disconnect_tip` once.                                             |
+| Emits       | `OldBlocksReverted` when the resulting tip is the LCA; `MoreBlocks` otherwise. |
 
 ### ConnectNewBlocks
 
-| Holds       | —                                                                                                                                                   |
-|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.connect_block` for the next block in `new blocks`. If rejected by consensus, adds that block to the [invalid blocks](#invalid-blocks). |
-| Emits       | `MoreBlocks` when more new blocks remain. `ModeChange` to standard mode when the last new block is connected. `BlockRejected` on consensus failure. |
+| Holds       | —                                                                                                                                                                  |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Takes the next block from `new blocks` and calls `chain.connect_block` for it. If rejected by consensus, adds that block to the [invalid blocks](#invalid-blocks). |
+| Emits       | `MoreBlocks` when more new blocks remain. `ModeChange` to standard mode when the last new block is connected. `BlockRejected` on consensus failure.                |
 
 ### RevertNewBlocks
 
-| Holds       | —                                                                                                                                    |
-|-------------|--------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | If the tip is not the LCA, calls `chain.disconnect_tip` once.                                                                        |
+| Holds       | —                                                                                                                                      |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | If the tip is not the LCA, calls `chain.disconnect_tip` once.                                                                          |
 | Emits       | `MoreBlocks` when the tip is still not the LCA; otherwise `NewBlocksReverted` when k > 0, or `ModeChange` to standard mode when k = 0. |
 
 ### ConnectOldBlocks
 
-| Holds       | —                                                                                                       |
-|-------------|---------------------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.connect_block` for the next block in `old blocks`.                                         |
-| Emits       | `MoreBlocks` when more old blocks remain; `ModeChange` to standard mode when the old tip is restored.   |
+| Holds       | —                                                                                                  |
+|-------------|----------------------------------------------------------------------------------------------------|
+| On entering | Takes the next block from `old blocks` and calls `chain.connect_block` for it.                     |
+| Emits       | `MoreBlocks` when the block is connected; `ModeChange` to standard mode when no old block is left. |
 
 Any other error from `chain`, a rejection that is not by consensus included, and any rejection in ConnectOldBlocks,
 whose blocks were connected before, are an error of the action: a node failure.

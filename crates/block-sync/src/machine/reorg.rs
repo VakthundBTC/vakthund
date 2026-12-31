@@ -1,5 +1,7 @@
 //! The reorg machine (`docs/modules/block-sync/state-machines.md`, "Reorg machine").
 
+use std::collections::VecDeque;
+
 use bitcoin::{BlockHash, BlockHeight};
 use interfaces::chain::{Chain, ChainError};
 use interfaces::net::Net;
@@ -30,13 +32,11 @@ pub enum Event {
 pub struct ReorgMachine<N, C> {
     ctx: Context<N, C>,
     lca: BlockHash,
-    /// The candidate's blocks after the LCA, in height order.
-    new_blocks: Vec<BlockHash>,
+    /// The candidate's blocks after the LCA still to connect, in height order.
+    new_blocks: VecDeque<BlockHash>,
     /// The active chain's blocks after the LCA, in height order; recorded in Start. k is their
-    /// number.
-    old_blocks: Vec<BlockHash>,
-    /// Index of the next block to connect in `new_blocks` or `old_blocks`.
-    next_block: usize,
+    /// number. ConnectOldBlocks takes them out as it connects them.
+    old_blocks: VecDeque<BlockHash>,
 
     /// State machine state
     state: State,
@@ -49,9 +49,8 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
             ctx,
             state: State::Start,
             lca: fork.lca,
-            new_blocks: fork.blocks,
-            old_blocks: Vec::new(),
-            next_block: 0,
+            new_blocks: fork.blocks.into(),
+            old_blocks: VecDeque::new(),
         }
     }
 
@@ -65,7 +64,6 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
 
         let tip = self.ctx.chain.tip().await?;
         self.old_blocks.clear();
-        self.next_block = 0;
 
         for height in lca.height.to_u32() + 1..=tip.height.to_u32() {
             let entry = self
@@ -75,7 +73,7 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
                 .await?
                 .ok_or(ChainError::UnknownHeader)?;
 
-            self.old_blocks.push(entry.header.block_hash());
+            self.old_blocks.push_back(entry.header.block_hash());
         }
 
         if self.old_blocks.is_empty() {
@@ -97,23 +95,23 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
     /// Only `Consensus` is a rejection of the block; any other error means the chain is not
     /// what the machine expects: a node failure.
     async fn connect_new_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        let Some(&hash) = self.new_blocks.get(self.next_block) else {
+        let Some(hash) = self.new_blocks.pop_front() else {
             return Ok(Outcome::ModeChange(Mode::Standard));
         };
-        match self.ctx.chain.connect_block(hash).await {
-            Ok(_) => {
-                self.next_block += 1;
-                if self.next_block < self.new_blocks.len() {
-                    Ok(Outcome::Event(Event::MoreBlocks))
-                } else {
-                    Ok(Outcome::ModeChange(Mode::Standard))
-                }
-            }
-            Err(ChainError::Consensus { .. }) => {
-                self.ctx.invalid_blocks.insert(hash);
-                Ok(Outcome::Event(Event::BlockRejected))
-            }
-            Err(error) => Err(error.into()),
+
+        if let Err(error) = self.ctx.chain.connect_block(hash).await {
+            let ChainError::Consensus { .. } = error else {
+                return Err(error.into());
+            };
+
+            self.ctx.invalid_blocks.insert(hash);
+            return Ok(Outcome::Event(Event::BlockRejected));
+        }
+
+        if self.new_blocks.is_empty() {
+            Ok(Outcome::ModeChange(Mode::Standard))
+        } else {
+            Ok(Outcome::Event(Event::MoreBlocks))
         }
     }
 
@@ -126,7 +124,6 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
             return Ok(Outcome::Event(Event::MoreBlocks));
         }
 
-        self.next_block = 0;
         if self.old_blocks.is_empty() {
             Ok(Outcome::ModeChange(Mode::Standard))
         } else {
@@ -136,14 +133,14 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
 
     /// A rejection is a node failure: these blocks were connected before.
     async fn connect_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
-        if let Some(&hash) = self.old_blocks.get(self.next_block) {
+        if let Some(hash) = self.old_blocks.pop_front() {
             self.ctx.chain.connect_block(hash).await?;
-            self.next_block += 1;
-        }
-        if self.next_block < self.old_blocks.len() {
-            Ok(Outcome::Event(Event::MoreBlocks))
-        } else {
+        };
+
+        if self.old_blocks.is_empty() {
             Ok(Outcome::ModeChange(Mode::Standard))
+        } else {
+            Ok(Outcome::Event(Event::MoreBlocks))
         }
     }
 }
