@@ -17,5 +17,7 @@ command = "mdbook-mermaid"
 
 [output.html]
 git-repository-url = "https://github.com/VakthundBTC/vakthund"
+# The menu shows only the pages, not the headings of the open page.
+sidebar-header-nav = false
 # Written by `mdbook-mermaid install`.
 additional-js = ["mermaid.min.js", "mermaid-init.js"]
