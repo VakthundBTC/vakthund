@@ -2,6 +2,7 @@
 
 use std::cmp::min;
 use std::mem;
+use std::time::Duration;
 
 use bitcoin::block::Header;
 use bitcoin::encoding::decode_from_slice;
@@ -10,11 +11,15 @@ use bitcoin_p2p_messages::message::HeadersMessage;
 use interfaces::chain::{Chain, ChainError};
 use interfaces::net::{Net, PeerId};
 use interfaces::queue::RoutedMessage;
+use tokio::time::timeout;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
-use crate::machine::{Fork, Input, Mode, Outcome, StateMachine, Until};
+use crate::machine::{Fork, Mode, Outcome, StateMachine};
 use crate::{MAX_HEADERS, locator_heights};
+
+/// How long Idle waits for an announcement before the loop gets control to handle commands.
+const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum State {
@@ -26,6 +31,7 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum Event {
+    NoAnnouncement,
     AnnouncementDropped,
     AnnouncementParentUnknown,
     MoreHeaders,
@@ -96,10 +102,11 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.blocks_to_download.clear();
         self.downloaded = 0;
 
-        match self.ctx.input.take() {
-            None => Ok(Outcome::Wait(Until::Input)),
-            Some(Input::Announcement(message)) => Ok(self.announced(message).await?),
-        }
+        let Ok(message) = timeout(ANNOUNCEMENT_WAIT, self.ctx.announcements.recv()).await else {
+            return Ok(Outcome::Event(Event::NoAnnouncement));
+        };
+
+        self.announced(message.ok_or(Error::QueueClosed)?).await
     }
 
     async fn announced(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
@@ -348,7 +355,7 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
     fn next(state: State, event: Event) -> Option<State> {
         use {Event::*, State::*};
         Some(match (state, event) {
-            (Idle, AnnouncementDropped) => Idle,
+            (Idle, NoAnnouncement | AnnouncementDropped) => Idle,
             (_, CandidateDropped) => Idle,
             (Idle, AnnouncementParentUnknown) => LocateHeaders,
             (LocateHeaders | DownloadHeaders, MoreHeaders) => DownloadHeaders,
@@ -360,10 +367,6 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ContextHolder<N, C> for StandardMachine<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C> {
-        &mut self.ctx
-    }
-
     fn into_context(self) -> Context<N, C> {
         self.ctx
     }

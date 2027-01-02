@@ -186,10 +186,6 @@ impl<N: Net, C: Chain> StateMachine for ReorgMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ContextHolder<N, C> for ReorgMachine<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C> {
-        &mut self.ctx
-    }
-
     fn into_context(self) -> Context<N, C> {
         self.ctx
     }

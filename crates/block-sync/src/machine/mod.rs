@@ -7,7 +7,6 @@ use bitcoin::BlockHash;
 use interfaces::block_sync::{SyncMode, SyncStatus};
 use interfaces::chain::Chain;
 use interfaces::net::Net;
-use interfaces::queue::RoutedMessage;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
@@ -37,21 +36,9 @@ pub enum Mode {
 pub enum Outcome<E> {
     Event(E),
     /// No event until what it waits for; the loop then runs the action again.
-    Wait(Until),
+    Wait(Duration),
     /// Emitted by a terminal state, instead of an event.
     ModeChange(Mode),
-}
-
-/// What an action that returned `Wait` waits for.
-pub enum Until {
-    /// The loop puts it in the context.
-    Input,
-    Delay(Duration),
-}
-
-/// What the loop puts in the context for an action that waits.
-pub enum Input {
-    Announcement(RoutedMessage),
 }
 
 pub trait StateMachine {
@@ -88,7 +75,7 @@ pub trait StateMachine {
                     to: to.into(),
                 }))
             }
-            Outcome::Wait(until) => Ok(Outcome::Wait(until)),
+            Outcome::Wait(delay) => Ok(Outcome::Wait(delay)),
             Outcome::ModeChange(mode) => Ok(Outcome::ModeChange(mode)),
         }
     }
@@ -128,16 +115,6 @@ impl<N: Net, C: Chain> Machine<N, C> {
             Self::Standard(machine) => machine.step().await,
             Self::Reorg(machine) => machine.step().await,
         }
-    }
-
-    /// For the action that waits for an input; it takes it when it runs again.
-    pub fn set_input(&mut self, input: Input) {
-        let cx = match self {
-            Self::Ibd(machine) => machine.context_mut(),
-            Self::Standard(machine) => machine.context_mut(),
-            Self::Reorg(machine) => machine.context_mut(),
-        };
-        cx.input = Some(input);
     }
 
     /// Ends the machine; its context goes to the next one.

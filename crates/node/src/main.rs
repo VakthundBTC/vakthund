@@ -76,12 +76,14 @@ async fn run(config: Config) -> Result<(), NodeError> {
         &dir,
         Arc::new(announcements_tx),
     )?);
-    let (sync_handle, block_sync) = BlockSync::new(
+    let block_sync = BlockSync::new(
         Arc::clone(&net),
         chain_handle.clone(),
         &config.block_sync,
         config.network,
+        announcements_rx,
     );
+    let sync_handle = block_sync.handle();
 
     let node_stop = CancellationToken::new();
     let rpc_stop = CancellationToken::new();
@@ -100,7 +102,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
     };
 
     let mut chain_task = tokio::spawn(chain_workers.run());
-    let mut sync_task = tokio::spawn(block_sync.run(announcements_rx));
+    let mut sync_task = tokio::spawn(block_sync.run());
     let net_for_task = Arc::clone(&net);
     let mut net_task = tokio::spawn(async move { net_for_task.run().await });
     let mut unix_rpc_task = tokio::spawn(unix_rpc.run(rpc_stop.clone()));

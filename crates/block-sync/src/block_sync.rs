@@ -11,14 +11,15 @@ use crate::config::BlockSyncConfig;
 use crate::context::Context;
 use crate::error::Error;
 use crate::handle::{BlockSyncHandle, Command};
-use crate::machine::{Input, Machine, Mode, Outcome, Until};
+use crate::machine::{Machine, Mode, Outcome};
 use crate::queue::QueueReceiver;
 
 /// `block-sync`: runs the machines ("The loop"). Holds the context until the first machine takes
 /// it; from then on the current machine owns it and hands it to the next on a mode change.
 pub struct BlockSync<N, C> {
-    pub(crate) ctx: Context<N, C>,
+    ctx: Context<N, C>,
     commands: mpsc::UnboundedReceiver<Command>,
+    handle: BlockSyncHandle,
 }
 
 impl<N: Net, C: Chain> BlockSync<N, C> {
@@ -27,16 +28,20 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         chain: C,
         config: &BlockSyncConfig,
         network: Network,
-    ) -> (BlockSyncHandle, Self) {
-        let (commands_tx, commands) = mpsc::unbounded_channel();
-        let handle = BlockSyncHandle {
-            commands: commands_tx,
-        };
-        let sync = Self {
-            ctx: Context::new(net, chain, config, network),
+        announcements: QueueReceiver,
+    ) -> Self {
+        let (sender, commands) = mpsc::unbounded_channel();
+
+        Self {
+            ctx: Context::new(net, chain, config, network, announcements),
             commands,
-        };
-        (handle, sync)
+            handle: BlockSyncHandle { commands: sender },
+        }
+    }
+
+    /// Queries and stops the loop. Take it before [`BlockSync::run`], which consumes `self`.
+    pub fn handle(&self) -> BlockSyncHandle {
+        self.handle.clone()
     }
 
     /// The machine of the mode `block-sync` starts in ("Modes"): IBD when the tip is the genesis
@@ -55,45 +60,22 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
 
     /// Runs the state-machine loop until [`interfaces::block_sync::BlockSync::stop`] is called or
     /// a node failure occurs (`docs/architecture/overview.md`, "Lifecycle").
-    pub async fn run(self, mut announcements: QueueReceiver) -> Result<(), Error> {
-        let Self { ctx, mut commands } = self;
+    pub async fn run(self) -> Result<(), Error> {
+        let Self {
+            ctx, mut commands, ..
+        } = self;
         let mut machine = Self::init_machine(ctx).await?;
+
         loop {
             while let Ok(command) = commands.try_recv() {
                 if handle_command(&machine, command).is_break() {
                     return Ok(());
                 }
             }
+
             match machine.step().await? {
-                Outcome::Event(_transition) => {}
-                Outcome::Wait(Until::Input) => loop {
-                    tokio::select! {
-                        Some(command) = commands.recv() => {
-                            if handle_command(&machine, command).is_break() {
-                                return Ok(());
-                            }
-                        }
-                        message = announcements.recv() => {
-                            let message = message.ok_or(Error::QueueClosed)?;
-                            machine.set_input(Input::Announcement(message));
-                            break;
-                        }
-                    }
-                },
-                Outcome::Wait(Until::Delay(delay)) => {
-                    let sleep = tokio::time::sleep(delay);
-                    tokio::pin!(sleep);
-                    loop {
-                        tokio::select! {
-                            Some(command) = commands.recv() => {
-                                if handle_command(&machine, command).is_break() {
-                                    return Ok(());
-                                }
-                            }
-                            _ = &mut sleep => break,
-                        }
-                    }
-                }
+                Outcome::Event(_) => {}
+                Outcome::Wait(delay) => tokio::time::sleep(delay).await,
                 Outcome::ModeChange(mode) => {
                     machine = Machine::new(mode, machine.into_context()).await?;
                 }
