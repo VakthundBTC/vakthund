@@ -1,3 +1,5 @@
+//! The `block-sync` interface for other modules (`docs/modules/block-sync/README.md`).
+
 use interfaces::block_sync::{BlockSync, SyncStatus};
 use tokio::sync::watch;
 

@@ -27,6 +27,8 @@ pub const SOCKET_NAME: &str = "vakthund.sock";
 const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum time graceful shutdown waits for in-flight Unix RPC requests to finish.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Delay before accepting again after a failure, as `axum` does for the HTTP server.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Canonical Unix socket path for a network directory (`<datadir>/<network>/vakthund.sock`).
 pub fn socket_path(dir: &Path) -> PathBuf {
@@ -106,7 +108,11 @@ impl<N: Net + 'static, C: Chain + 'static, B: BlockSync + 'static> UnixRpcServer
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let (stream, _) = accepted.map_err(Error::Serve)?;
+                    let Ok((stream, _)) = accepted else {
+                        // Not a node failure: too many open connections, for example.
+                        time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    };
                     let service = Arc::clone(&service);
                     let shutdown = shutdown.clone();
                     tracker.spawn(async move {
@@ -156,7 +162,10 @@ async fn handle_connection<N: Net, C: Chain, B: BlockSync>(
             if line.is_empty() {
                 continue;
             }
-            service.handle_command(&line).await
+            match service.handle_command(&line).await {
+                Some(reply) => reply,
+                None => continue,
+            }
         };
         let mut payload = serde_json::to_vec(&reply).unwrap_or_else(|_| {
             br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization failed"}}"#

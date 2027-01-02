@@ -298,7 +298,8 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
     async fn blocks_download(&mut self) -> Result<Outcome<Event>, Error> {
         let mut tip = self.ctx.chain.tip().await?;
 
-        // check two cases: tip is already among candidate headers or candidate points to earlier fork
+        // Check two cases: tip is already among candidate headers or candidate points to earlier
+        // fork
         let begin = loop {
             if let Some(offset) = self.candidate.position(tip.hash, tip.height) {
                 break offset;
@@ -309,7 +310,7 @@ impl<N: Net, C: Chain> IbdMachine<N, C> {
         // Process at most `blocks_per_request` blocks per step (stored or missing) so the loop
         // regains control between batches.
         let batch_size = min(
-            self.ctx.config.blocks_per_request,
+            self.ctx.config.blocks_per_request.get(),
             self.candidate.headers.len() - begin,
         );
         let end = begin + batch_size;

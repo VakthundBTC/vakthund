@@ -79,7 +79,9 @@ async fn handle_rpc<N: Net, C: Chain, B: BlockSync>(
     State(service): State<Arc<RpcService<N, C, B>>>,
     body: Bytes,
 ) -> Response {
-    let reply = service.handle_command(&body).await;
+    let Some(reply) = service.handle_command(&body).await else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
     let payload = serde_json::to_vec(&reply).unwrap_or_else(|_| {
         br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization failed"}}"#
             .to_vec()

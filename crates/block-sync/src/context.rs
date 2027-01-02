@@ -12,7 +12,7 @@ use crate::QueueReceiver;
 use crate::config::BlockSyncConfig;
 
 /// What every machine shares: the `net` and `chain` calls, the config, the invalid blocks and the
-/// input. Owned by the current machine.
+/// announcement queue. Owned by the current machine.
 pub struct Context<N, C> {
     pub(crate) net: N,
     pub(crate) chain: C,
@@ -23,8 +23,7 @@ pub struct Context<N, C> {
     pub(crate) announcements: QueueReceiver,
 }
 
-/// A machine that owns the context. The loop reaches the context through it to give an input,
-/// and takes it back on a mode change.
+/// A machine that owns the context. The loop takes the context back on a mode change.
 pub trait ContextHolder<N, C> {
     /// Ends the machine; its context goes to the next one.
     fn into_context(self) -> Context<N, C>;
@@ -61,7 +60,7 @@ impl<N: Net, C: Chain> Context<N, C> {
         locator: Vec<BlockHash>,
         stop: BlockHash,
     ) -> Option<Vec<Header>> {
-        for _ in 0..self.config.sync_peer_attempts {
+        for _ in 0..self.config.sync_peer_attempts.get() {
             match self.net.get_headers(peer, locator.clone(), stop).await {
                 Ok(headers) => return Some(headers),
                 Err(NetError::Timeout) => {}
@@ -81,7 +80,7 @@ impl<N: Net, C: Chain> Context<N, C> {
         hashes: Vec<BlockHash>,
     ) -> Option<Vec<Block>> {
         let mut received = HashMap::new();
-        for _ in 0..self.config.sync_peer_attempts {
+        for _ in 0..self.config.sync_peer_attempts.get() {
             let missing: Vec<BlockHash> = hashes
                 .iter()
                 .filter(|hash| !received.contains_key(*hash))

@@ -48,27 +48,30 @@ impl<N, C, B> RpcService<N, C, B> {
 }
 
 impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
-    /// Parses a JSON-RPC 2.0 payload and dispatches it to the matching RPC method.
-    pub async fn handle_command(&self, body: &[u8]) -> JsonRpcResponse {
+    /// Parses a JSON-RPC 2.0 payload and dispatches it to the matching RPC method. `None` for a
+    /// notification, a request without an `id`: it is executed, but MUST NOT be answered.
+    pub async fn handle_command(&self, body: &[u8]) -> Option<JsonRpcResponse> {
         let value: Value = match serde_json::from_slice(body) {
             Ok(value) => value,
             Err(error) => {
-                return JsonRpcResponse::error(
+                return Some(JsonRpcResponse::error(
                     Value::Null,
                     RpcError::parse_error(error.to_string()),
-                );
+                ));
             }
         };
+        let is_notification = value.get("id").is_none();
         let request: JsonRpcRequest = match serde_json::from_value(value) {
             Ok(request) => request,
             Err(error) => {
-                return JsonRpcResponse::error(
+                return Some(JsonRpcResponse::error(
                     Value::Null,
                     RpcError::invalid_request(error.to_string()),
-                );
+                ));
             }
         };
-        self.dispatch(request).await
+        let reply = self.dispatch(request).await;
+        (!is_notification).then_some(reply)
     }
 
     /// Dispatches a parsed JSON-RPC 2.0 request to the matching RPC method.

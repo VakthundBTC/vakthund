@@ -88,8 +88,7 @@ fn build_script_threads() -> Result<(), NodeError> {
         .map_err(NodeError::ScriptThreads)
 }
 
-/// Runs `net`, `chain`, `block-sync`, and optionally `rpc` until SIGINT, SIGTERM, an RPC `stop`,
-/// or a node failure.
+/// Runs `net`, `chain`, `block-sync` and `rpc` until SIGINT, SIGTERM, an RPC `stop`, or a node failure.
 async fn run(config: Config) -> Result<(), NodeError> {
     // Register signal handlers before opening stores so early signals are captured and a second
     // signal during graceful shutdown can force an immediate exit.
@@ -97,7 +96,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
 
     let dir = config.datadir.join(config.network.to_core_arg());
 
-    // ---- Initializing modules ---
+    // ---- Initializing modules ----
 
     // The `chain` module represented as a `ChainHandle` for its commands
     let chain_handle = chain::open(&config.chain, config.network, &dir)?;
@@ -143,7 +142,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
         None
     };
 
-    // ---- Launching the node ---
+    // ---- Launching the node ----
 
     let sync_task = spawn_module(&node_stop, block_sync.run(sync_stop.clone()));
     let net_task = spawn_module(&node_stop, net.run(net_stop.clone()));
@@ -155,6 +154,8 @@ async fn run(config: Config) -> Result<(), NodeError> {
         () = signals.recv() => {}
         () = node_stop.cancelled() => {}
     }
+
+    // ---- Shutdown all tasks ----
 
     // Reverse-dependency shutdown: stop RPC servers first so in-flight responses (including
     // `stop`) flush cleanly, then stop `block-sync` and `net` together.

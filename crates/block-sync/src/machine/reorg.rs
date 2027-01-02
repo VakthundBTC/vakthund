@@ -135,7 +135,7 @@ impl<N: Net, C: Chain> ReorgMachine<N, C> {
     async fn connect_old_blocks(&mut self) -> Result<Outcome<Event>, Error> {
         if let Some(hash) = self.old_blocks.pop_front() {
             self.ctx.chain.connect_block(hash).await?;
-        };
+        }
 
         if self.old_blocks.is_empty() {
             Ok(Outcome::ModeChange(Mode::Standard))
