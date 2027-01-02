@@ -1,30 +1,57 @@
-//! HTTP server serving JSON-RPC 2.0 on `POST /`, with bounded graceful shutdown.
+//! Serves the JSON-RPC API on `POST /`, over TCP and over the Unix socket, with bounded graceful
+//! shutdown.
 
+use std::fmt::Debug;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::error_handling::HandleError;
+use axum::http::StatusCode;
+use axum::serve::Listener;
 use bitcoin::Network;
-use interfaces::block_sync::BlockSync;
-use interfaces::chain::Chain;
-use interfaces::net::Net;
+use jsonrpsee::core::BoxError;
+use jsonrpsee::server::{BatchRequestConfig, Methods, Server, ServerConfig, stop_channel};
 use tokio::net::TcpListener;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::RpcService;
 use crate::config::RpcConfig;
 use crate::error::Error;
 
 /// Maximum time graceful RPC shutdown waits for keep-alive clients to close.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REQUEST_BYTES: u32 = 2 * 1024 * 1024;
+/// More than `get_block` needs for a block of 4 MB: its hex and its txids.
+const MAX_RESPONSE_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_BATCH_REQUESTS: u32 = 100;
+
+/// The API on `POST /`. Each router has its own `max_requests`.
+pub(crate) fn router(config: &RpcConfig, methods: Methods) -> Router {
+    let server_config = ServerConfig::builder()
+        .http_only()
+        // `axum` owns the connections, so this counts requests.
+        .max_connections(config.max_requests.get())
+        .max_request_body_size(MAX_REQUEST_BYTES)
+        .max_response_body_size(MAX_RESPONSE_BYTES)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_REQUESTS))
+        .build();
+
+    // Only WebSocket connections use it.
+    let (stop, _) = stop_channel();
+
+    let api = Server::builder()
+        .set_config(server_config)
+        .to_service_builder()
+        .build(methods, stop);
+
+    let api = HandleError::new(api, |_: BoxError| async {
+        StatusCode::INTERNAL_SERVER_ERROR
+    });
+
+    Router::new().route_service("/", api)
+}
 
 pub struct RpcServer {
     listener: TcpListener,
@@ -33,66 +60,48 @@ pub struct RpcServer {
 
 impl RpcServer {
     /// Binds the TCP listener immediately so port conflicts fail during node start-up.
-    pub async fn bind<N: Net + 'static, C: Chain + 'static, B: BlockSync + 'static>(
+    pub async fn bind(
         config: &RpcConfig,
         network: Network,
-        service: Arc<RpcService<N, C, B>>,
+        methods: Methods,
     ) -> Result<Self, Error> {
-        let address = config.bind_addr(network);
+        let address: SocketAddr = config.bind_addr(network);
         let listener = TcpListener::bind(address)
             .await
             .map_err(|source| Error::Bind { address, source })?;
-        let router = Router::new()
-            .route("/", post(handle_rpc::<N, C, B>))
-            .with_state(service);
-        Ok(Self { listener, router })
-    }
-
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        self.listener.local_addr().map_err(Error::Serve)
+        Ok(Self {
+            listener,
+            router: router(config, methods),
+        })
     }
 
     /// Runs until `shutdown` is cancelled or the server fails.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), Error> {
-        let graceful = shutdown.clone();
-        let server = axum::serve(self.listener, self.router)
-            .with_graceful_shutdown(async move {
-                graceful.cancelled().await;
-            })
-            .into_future();
-        tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => result.map_err(Error::Serve),
-            () = shutdown.cancelled() => {
-                // Let in-flight responses (including `stop` itself) flush, while preventing an
-                // idle keep-alive client from hanging node shutdown indefinitely.
-                match time::timeout(STOP_TIMEOUT, &mut server).await {
-                    Ok(result) => result.map_err(Error::Serve),
-                    Err(_) => Ok(()),
-                }
-            }
-        }
+        serve(self.listener, self.router, shutdown).await
     }
 }
 
-async fn handle_rpc<N: Net, C: Chain, B: BlockSync>(
-    State(service): State<Arc<RpcService<N, C, B>>>,
-    body: Bytes,
-) -> Response {
-    let Some(reply) = service.handle_command(&body).await else {
-        return StatusCode::NO_CONTENT.into_response();
+/// Runs until `shutdown` is cancelled and the requests in progress are answered, or `STOP_TIMEOUT`
+/// has passed since.
+pub(crate) async fn serve<L>(
+    listener: L,
+    router: Router,
+    shutdown: CancellationToken,
+) -> Result<(), Error>
+where
+    L: Listener,
+    L::Addr: Debug,
+{
+    let server =
+        axum::serve(listener, router).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+
+    let deadline = async {
+        shutdown.cancelled().await;
+        time::sleep(STOP_TIMEOUT).await;
     };
-    let payload = serde_json::to_vec(&reply).unwrap_or_else(|_| {
-        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization failed"}}"#
-            .to_vec()
-    });
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        payload,
-    )
-        .into_response()
+
+    tokio::select! {
+        result = server.into_future() => result.map_err(Error::Serve),
+        () = deadline => Ok(()),
+    }
 }

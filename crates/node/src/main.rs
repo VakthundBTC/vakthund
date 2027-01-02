@@ -127,17 +127,20 @@ async fn run(config: Config) -> Result<(), NodeError> {
     let net_stop = CancellationToken::new();
 
     // The node's RPC
-    let rpc_service = Arc::new(RpcService::new(
+    let rpc_methods = RpcService::new(
         config.network,
         Arc::clone(&net),
         chain_handle,
         block_sync.handle(),
         node_stop.clone(),
-    ));
+    )
+    .into_methods();
 
-    let unix_rpc = UnixRpcServer::bind(rpc::socket_path(&dir), Arc::clone(&rpc_service)).await?;
-    let http_rpc = if config.rpc.enabled {
-        Some(RpcServer::bind(&config.rpc, config.network, rpc_service).await?)
+    let unix_rpc =
+        UnixRpcServer::bind(rpc::socket_path(&dir), &config.rpc, rpc_methods.clone()).await?;
+
+    let tcp_rpc = if config.rpc.enabled {
+        Some(RpcServer::bind(&config.rpc, config.network, rpc_methods).await?)
     } else {
         None
     };
@@ -147,8 +150,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
     let sync_task = spawn_module(&node_stop, block_sync.run(sync_stop.clone()));
     let net_task = spawn_module(&node_stop, net.run(net_stop.clone()));
     let unix_rpc_task = spawn_module(&node_stop, unix_rpc.run(rpc_stop.clone()));
-    let http_rpc_task =
-        http_rpc.map(|server| spawn_module(&node_stop, server.run(rpc_stop.clone())));
+    let tcp_rpc_task = tcp_rpc.map(|server| spawn_module(&node_stop, server.run(rpc_stop.clone())));
 
     tokio::select! {
         () = signals.recv() => {}
@@ -162,7 +164,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
     let shutdown = async {
         rpc_stop.cancel();
         let unix_rpc_res = flatten_rpc(unix_rpc_task.await);
-        let http_rpc_res = match http_rpc_task {
+        let tcp_rpc_res = match tcp_rpc_task {
             Some(task) => flatten_rpc(task.await),
             None => Ok(()),
         };
@@ -173,7 +175,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
         let net_res = flatten_net(net_task.await);
         let sync_res = flatten_sync(sync_task.await);
 
-        [net_res, sync_res, unix_rpc_res, http_rpc_res]
+        [net_res, sync_res, unix_rpc_res, tcp_rpc_res]
     };
 
     let results = tokio::select! {

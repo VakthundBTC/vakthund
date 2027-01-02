@@ -1,179 +1,98 @@
-//! Local Unix domain socket server serving newline-delimited JSON-RPC 2.0.
+//! The RPC server on the local Unix domain socket.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{fs, io};
 
-use interfaces::block_sync::BlockSync;
-use interfaces::chain::Chain;
-use interfaces::net::Net;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use axum::Router;
+use axum::serve::Listener;
+use jsonrpsee::server::Methods;
+use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::time;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
-use crate::api::RpcService;
-use crate::error::{Error, RpcError};
-use crate::types::JsonRpcResponse;
+use crate::config::RpcConfig;
+use crate::error::Error;
+use crate::server::{router, serve};
 
-/// Socket filename created under `<datadir>/<network>/`.
-pub const SOCKET_NAME: &str = "vakthund.sock";
-
-/// Maximum size of a single newline-delimited JSON-RPC request line (2 MiB, matching HTTP).
-const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum time graceful shutdown waits for in-flight Unix RPC requests to finish.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Delay before accepting again after a failure, as `axum` does for the HTTP server.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// Canonical Unix socket path for a network directory (`<datadir>/<network>/vakthund.sock`).
+/// The socket's path in a network's directory: `<datadir>/<network>/vakthund.sock`.
 pub fn socket_path(dir: &Path) -> PathBuf {
-    dir.join(SOCKET_NAME)
+    dir.join("vakthund.sock")
 }
 
-/// Removes the socket file when the server exits or is dropped.
-struct SocketGuard(PathBuf);
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+pub struct UnixRpcServer {
+    socket: UnixSocket,
+    router: Router,
 }
 
-pub struct UnixRpcServer<N, C, B> {
-    listener: UnixListener,
-    service: Arc<RpcService<N, C, B>>,
-    _guard: SocketGuard,
-}
-
-impl<N: Net + 'static, C: Chain + 'static, B: BlockSync + 'static> UnixRpcServer<N, C, B> {
-    /// Binds a Unix socket at `path`. Fails if another instance is already listening; replaces a
-    /// stale socket left behind after a crash.
-    pub async fn bind(path: PathBuf, service: Arc<RpcService<N, C, B>>) -> Result<Self, Error> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::BindUnix {
-                path: path.clone(),
-                source,
-            })?;
-        }
-        if path.exists() {
-            match UnixStream::connect(&path).await {
-                Ok(_) => return Err(Error::SocketInUse(path)),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                    ) =>
-                {
-                    fs::remove_file(&path).map_err(|source| Error::BindUnix {
-                        path: path.clone(),
-                        source,
-                    })?;
-                }
-                Err(source) => return Err(Error::BindUnix { path, source }),
-            }
-        }
-        let listener = UnixListener::bind(&path).map_err(|source| Error::BindUnix {
-            path: path.clone(),
-            source,
-        })?;
-        let guard = SocketGuard(path.clone());
-        // Restrict socket access to the user running the node.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            Error::BindUnix {
-                path: path.clone(),
-                source,
-            }
-        })?;
+impl UnixRpcServer {
+    /// Opens the socket at `path`. Fails if another program is listening on it.
+    pub async fn bind(path: PathBuf, config: &RpcConfig, methods: Methods) -> Result<Self, Error> {
         Ok(Self {
-            listener,
-            service,
-            _guard: guard,
+            socket: UnixSocket::bind(path).await?,
+            router: router(config, methods),
         })
     }
 
-    /// Accepts Unix socket clients until `shutdown` is cancelled, then waits briefly for in-flight
-    /// requests to flush their responses.
+    /// Runs until `shutdown` is cancelled or the server fails.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), Error> {
-        let Self {
-            listener,
-            service,
-            _guard,
-        } = self;
-        let tracker = TaskTracker::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        // Not a node failure: too many open connections, for example.
-                        time::sleep(ACCEPT_RETRY_DELAY).await;
-                        continue;
-                    };
-                    let service = Arc::clone(&service);
-                    let shutdown = shutdown.clone();
-                    tracker.spawn(async move {
-                        handle_connection(stream, service, shutdown).await;
-                    });
-                }
-                () = shutdown.cancelled() => break,
-            }
-        }
-        tracker.close();
-        let _ = time::timeout(STOP_TIMEOUT, tracker.wait()).await;
-        Ok(())
+        serve(self.socket, self.router, shutdown).await
     }
 }
 
-async fn handle_connection<N: Net, C: Chain, B: BlockSync>(
-    stream: UnixStream,
-    service: Arc<RpcService<N, C, B>>,
-    shutdown: CancellationToken,
-) {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let mut limited = (&mut reader).take(MAX_LINE_BYTES + 1);
-        let read = tokio::select! {
-            result = limited.read_until(b'\n', &mut line) => result,
-            () = shutdown.cancelled() => break,
+/// A listening socket that only the user running the node can open. Dropping it removes its file.
+struct UnixSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl UnixSocket {
+    async fn bind(path: PathBuf) -> Result<Self, Error> {
+        let failed = |source| Error::BindUnix {
+            path: path.clone(),
+            source,
         };
-        let Ok(n) = read else {
-            break;
-        };
-        if n == 0 {
-            break;
+
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(failed)?;
         }
-        let too_long = (line.len() as u64) > MAX_LINE_BYTES;
-        let reply = if too_long {
-            JsonRpcResponse::error(
-                serde_json::Value::Null,
-                RpcError::invalid_request("request line exceeds 2 MiB limit"),
-            )
-        } else {
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
-            }
-            if line.is_empty() {
-                continue;
-            }
-            match service.handle_command(&line).await {
-                Some(reply) => reply,
-                None => continue,
-            }
-        };
-        let mut payload = serde_json::to_vec(&reply).unwrap_or_else(|_| {
-            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization failed"}}"#
-                .to_vec()
-        });
-        payload.push(b'\n');
-        if writer.write_all(&payload).await.is_err() || writer.flush().await.is_err() || too_long {
-            break;
+
+        match UnixStream::connect(&path).await {
+            Ok(_) => return Err(Error::SocketInUse(path)),
+            Err(error) => match error.kind() {
+                io::ErrorKind::NotFound => {}
+                // Left behind by a crash.
+                io::ErrorKind::ConnectionRefused => fs::remove_file(&path).map_err(failed)?,
+                _ => return Err(failed(error)),
+            },
         }
+
+        let listener = UnixListener::bind(&path).map_err(failed)?;
+        let socket = Self {
+            listener,
+            path: path.clone(),
+        };
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+        Ok(socket)
+    }
+}
+
+impl Drop for UnixSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Listener for UnixSocket {
+    type Io = UnixStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        Listener::accept(&mut self.listener).await
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
     }
 }

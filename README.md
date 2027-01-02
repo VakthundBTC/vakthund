@@ -46,13 +46,13 @@ All options: [configuration](docs/architecture/overview.md#configuration).
 ## CLI and RPC
 
 ```bash
-vakthund-cli --config vakthund.toml status  # mode and state of the sync
-vakthund-cli --config vakthund.toml tip     # the latest connected block
-vakthund-cli --config vakthund.toml peers   # known peers
-vakthund-cli --help                         # all commands
+vakthund-cli --config vakthund.toml status                   # mode and state of the sync
+vakthund-cli --config vakthund.toml tip                      # the latest connected block
+vakthund-cli --config vakthund.toml header-at 100            # the header at height 100
+vakthund-cli --help                                          # all commands
 ```
 
-The CLI uses JSON-RPC over a Unix socket, which is always on. For JSON-RPC over HTTP, add this to `vakthund.toml`:
+The CLI uses JSON-RPC over a Unix socket, which is always on. To also serve it over TCP, add this to `vakthund.toml`:
 
 ```toml
 [rpc]
@@ -60,9 +60,9 @@ enabled = true                # listens on 127.0.0.1:8332 on main
 ```
 
 ```bash
-curl -d '{"jsonrpc":"2.0","id":1,"method":"get_tip"}' http://127.0.0.1:8332
+curl -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"get_header_at","params":{"height":100}}' \
+  http://127.0.0.1:8332
 ```
-
-The HTTP server has no password, so do not expose it to a network.
 
 All methods: [RPC documentation](docs/modules/rpc/README.md).

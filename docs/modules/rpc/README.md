@@ -8,24 +8,29 @@ every method is a call to [net](../net/README.md#interface), [chain](../chain/RE
 
 ## Transports
 
-| Transport          | Enabled                                                 | Address                             | One message is          |
-|--------------------|---------------------------------------------------------|-------------------------------------|-------------------------|
-| Unix domain socket | always                                                  | `<datadir>/<network>/vakthund.sock` | one line, at most 2 MiB |
-| HTTP/1.1           | with `enabled = true` ([configuration](#configuration)) | `bind`, by default only `127.0.0.1` | the body of a `POST /`  |
+| Transport          | Enabled                                                 | Address                             |
+|--------------------|---------------------------------------------------------|-------------------------------------|
+| Unix domain socket | always                                                  | `<datadir>/<network>/vakthund.sock` |
+| TCP                | with `enabled = true` ([configuration](#configuration)) | `bind`, by default only `127.0.0.1` |
 
 - The socket file is readable and writable only for the user who runs the node. At start-up a socket file left behind by
   a crash is replaced; one that another process listens on is a start-up failure.
-- The HTTP server has no authentication: every client that reaches its address can call every method, `stop` included.
+- The TCP server has no authentication: every client that reaches its address can call every method, `stop` included.
 
 ---
 
 ## Requests
 
-A request has the members `jsonrpc` (`"2.0"`), `id`, `method` and `params`. Parameters are given by name, as an object.
-The answer has the request's `id` and either `result` or `error`.
+A request has the members `jsonrpc` (`"2.0"`), `id`, `method` and `params`. Parameters are given by name, as an object;
+unknown ones are ignored. The answer has the request's `id` and either `result` or `error`.
 
-- A request without `id` is a notification: it is executed and not answered. Over HTTP it gets status 204.
-- Batches are not supported in v0.1.
+- The request MUST have the header `Content-Type: application/json`; otherwise it gets status 415.
+- The body is at most 2 MiB; a larger one gets status 413.
+- A batch has at most 100 requests.
+- An answer, also to a whole batch, is at most 16 MiB. A larger one is replaced by an [error](#errors).
+- Each transport handles at most `max_requests` HTTP requests at once; a further one gets status 429. A batch counts as
+  one.
+- A request without `id` is a notification: it is not executed, and gets status 200 with the body `null`.
 
 ---
 
@@ -78,6 +83,9 @@ A peer is `id`, `address`, `keep_connected`, `state` (`known`, `connecting` or `
 | `-32601` | unknown method                                                      |
 | `-32602` | invalid parameters                                                  |
 | `-32603` | internal error: a failure of `chain` or of the `peer-list` store    |
+| `-32008` | the answer is larger than 16 MiB                                    |
+| `-32010` | a batch of more than 100 requests                                   |
+| `-32011` | the answer to a batch is larger than 16 MiB                         |
 | `-1`     | unknown peer                                                        |
 | `-2`     | the peer is connecting or connected, or `net` is reconnecting to it |
 | `-3`     | the address gets the same peer id as another known peer             |
@@ -91,7 +99,7 @@ A server that cannot accept a connection, for example because too many files are
 ## Command-line tool
 
 `vakthund-cli` calls one method and prints its result as JSON. It connects to the Unix socket given by
-`--config <file>`, `--datadir <dir>` with `--network <name>`, or `--socket <path>`, or to the HTTP server at
+`--config <file>`, `--datadir <dir>` with `--network <name>`, or `--socket <path>`, or to the TCP server at
 `--rpc <ip:port>`. It waits at most 30 seconds for the answer.
 
 ---
@@ -100,8 +108,9 @@ A server that cannot accept a connection, for example because too many files are
 
 ```toml
 [rpc]
-enabled = false            # start the HTTP server; the Unix socket is always on
-# bind = "127.0.0.1:8332"  # address of the HTTP server; optional, the default ports per network are below
+enabled = false            # start the TCP server; the Unix socket is always on
+# bind = "127.0.0.1:8332"  # address of the TCP server; optional, the default ports per network are below
+max_requests = 100         # requests handled at once, for each transport separately; at least 1
 ```
 
 | Network    | Default port |
