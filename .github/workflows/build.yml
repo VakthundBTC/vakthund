@@ -1,0 +1,72 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  binaries:
+    name: Binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runner: ubuntu-24.04
+          - target: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev libclang-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install boost
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --bins
+
+      # An archive, because artifacts lose the executable permission.
+      - name: Package
+        run: tar -czf vakthund-${{ matrix.target }}.tar.gz -C target/release vakthund vakthund-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vakthund-${{ matrix.target }}
+          path: vakthund-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  docker:
+    name: Docker image (linux-amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build -t vakthund .
+
+      - name: Start the node and call it with the CLI
+        run: |
+          printf 'network = "regtest"\ndatadir = "/data"\n' > vakthund.toml
+          docker run -d --name vakthund -v "$PWD/vakthund.toml:/etc/vakthund.toml:ro" vakthund
+          sleep 5
+          docker exec vakthund vakthund-cli --config /etc/vakthund.toml status
+          docker stop -t 30 vakthund
+          test "$(docker inspect --format '{{.State.ExitCode}}' vakthund)" = 0

@@ -43,6 +43,27 @@ Stop the node with Ctrl+C or with `vakthund-cli stop`.
 
 All options: [configuration](docs/architecture/overview.md#configuration).
 
+## Docker
+
+The image contains the node and the CLI. Use `datadir = "/data"` in `vakthund.toml`.
+
+```bash
+docker build -t vakthund .
+```
+
+```bash
+docker run -d --name vakthund --stop-timeout 30 \
+  -v vakthund-data:/data \
+  -v "$PWD/vakthund.toml:/etc/vakthund.toml:ro" \
+  vakthund
+```
+
+```bash
+docker exec vakthund vakthund-cli --config /etc/vakthund.toml status
+```
+
+If the build is killed for lack of memory, limit its parallel jobs with `--build-arg JOBS=4`.
+
 ## CLI and RPC
 
 ```bash
