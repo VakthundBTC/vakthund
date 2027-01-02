@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use interfaces::queue::{MessageQueue, QueueError, RoutedMessage};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
+
+use crate::error::Error;
 
 /// Of payloads.
 const QUEUE_SIZE: usize = 256 * 1024 * 1024;
@@ -48,10 +51,16 @@ pub struct QueueReceiver {
 }
 
 impl QueueReceiver {
-    /// Waits for the next announcement; `None` once `net` has dropped the push side.
-    pub async fn recv(&mut self) -> Option<RoutedMessage> {
-        let message = self.receiver.recv().await?;
-        self.size.fetch_sub(message.payload.len(), Ordering::SeqCst);
-        Some(message)
+    /// The next announcement, or `None` if the queue is empty. Never waits. Fails once `net` has
+    /// dropped the push side.
+    pub(crate) fn try_recv(&mut self) -> Result<Option<RoutedMessage>, Error> {
+        match self.receiver.try_recv() {
+            Ok(message) => {
+                self.size.fetch_sub(message.payload.len(), Ordering::SeqCst);
+                Ok(Some(message))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Error::QueueClosed),
+        }
     }
 }

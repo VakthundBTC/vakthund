@@ -12,14 +12,13 @@ use bitcoin_p2p_messages::message_blockdata::Inventory;
 use interfaces::chain::{Chain, ChainError};
 use interfaces::net::{Command, Net, PeerId};
 use interfaces::queue::RoutedMessage;
-use tokio::time::timeout;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
 use crate::machine::{Fork, Mode, Outcome, StateMachine};
 use crate::{MAX_HEADERS, locator_heights};
 
-/// How long Idle waits for an announcement before the loop gets control.
+/// How long the loop waits before it runs Idle again when the queue is empty.
 const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
@@ -32,7 +31,6 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum Event {
-    NoAnnouncement,
     AnnouncementDropped,
     HeadersRequired,
     MoreHeaders,
@@ -103,11 +101,10 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.blocks_to_download.clear();
         self.downloaded = 0;
 
-        let Ok(message) = timeout(ANNOUNCEMENT_WAIT, self.ctx.announcements.recv()).await else {
-            return Ok(Outcome::Event(Event::NoAnnouncement));
-        };
-
-        self.announced(message.ok_or(Error::QueueClosed)?).await
+        match self.ctx.announcements.try_recv()? {
+            Some(message) => self.announced(message).await,
+            None => Ok(Outcome::Wait(ANNOUNCEMENT_WAIT)),
+        }
     }
 
     async fn announced(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
@@ -396,7 +393,7 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
     fn next(state: State, event: Event) -> Option<State> {
         use {Event::*, State::*};
         Some(match (state, event) {
-            (Idle, NoAnnouncement | AnnouncementDropped) => Idle,
+            (Idle, AnnouncementDropped) => Idle,
             (_, CandidateDropped) => Idle,
             (Idle, HeadersRequired) => LocateHeaders,
             (LocateHeaders | DownloadHeaders, MoreHeaders) => DownloadHeaders,

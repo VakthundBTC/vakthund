@@ -13,8 +13,8 @@ time: a candidate that is dropped is found again from a later announcement.
 
 In v0.1 every call a machine makes is synchronous: an action makes it and has its result before it goes on. This holds
 for the calls to `chain` and for the calls to `net`, requests to peers included: `net.get_headers` and `net.get_blocks`
-return the peer's answer, or fail ([requests](../net/README.md#requests)). The standard machine's Idle waits for the
-next block announcement from the [queue](#queue) in the same way, for at most the [announcement wait](#constants).
+return the peer's answer, or fail ([requests](../net/README.md#requests)). Taking an announcement from the
+[queue](#queue) never waits – the result is always either the next announcement or nothing when the queue is empty.
 
 ## Actions and transitions
 
@@ -24,8 +24,9 @@ functions:
 - The action of the current state, `act() -> Event | Wait(delay)`. It may call `chain` and `net`, take announcements
   from the queue, and change the machine's data, but never the state. It runs when its state is entered, does its whole
   work, waiting for whatever it calls, and returns an event, or `Wait` when it has nothing to do until a delay passes.
-  The loop then runs the same action again ([the loop](#the-loop)). In v0.1 the only delay is the IBD machine's
-  ChoosePeer [peer wait](#constants).
+  The loop then runs the same action again ([the loop](#the-loop)). In v0.1 two states return `Wait`: the IBD machine's
+  ChoosePeer, with the [peer wait](#constants), and the standard machine's Idle, with the
+  [announcement wait](#constants).
 - The transition, `next(state, event) -> state`. It is pure: the new state depends only on the state and the event.
 
 An event returned by an action is pushed to the internal queue. When the loop takes it, `next` gives the new state and
@@ -59,10 +60,10 @@ pushed to the internal queue. Creating a machine enters its first state the same
 When the action returns `Wait`, the internal queue is empty: the loop sleeps for the delay and runs the action of the
 current state again. The action's event is then pushed to the internal queue.
 
-The answers of `net` and the block announcements are waited for inside the actions ([calls](#calls)). So the machine of
-the current mode runs from state to state until its `ModeChange`, and the loop gets control after every action.
+The answers of `net` are waited for inside the actions ([calls](#calls)). So the machine of the current mode runs from
+state to state until its `ModeChange`, and the loop gets control after every action.
 
-After every action the loop publishes the [status](README.md#status) and checks whether the node has asked it to stop
+After every action the loop publishes the [status](README.md#interface) and checks whether the node has asked it to stop
 ([lifecycle](../../architecture/overview.md#lifecycle)). It stops only there, so an action always finishes.
 
 ### Modes
@@ -75,7 +76,7 @@ stored, and reorg mode back to standard mode, whose machine starts again in Idle
 ### Queue
 
 The `net` pushes block announcements to the queue ([routing table](../net/README.md#routing-table)) and then the
-standard machine takes them in order, one each time it enters [Idle](#idle). The queue holds at most 256 MiB of
+standard machine takes them in order, one each time [Idle](#idle) runs. The queue holds at most 256 MiB of
 payloads. A push that would exceed that is a node failure, and the node stops: the node connects only to peers the
 operator chose and trusts, so a full queue means they flood it ([overview](../../architecture/overview.md)).
 
@@ -94,12 +95,12 @@ restart: after a restart an invalid chain may be downloaded once more, and is fo
 
 ### Constants
 
-| Constant          | Value   | Meaning                                                               |
-|-------------------|---------|-----------------------------------------------------------------------|
-| queue size        | 256 MiB | payloads in the queue                                                 |
-| `MAX_HEADERS`     | 2000    | headers in one `headers` message                                      |
-| peer wait         | 1 s     | how long ChoosePeer waits before it looks for a peer again            |
-| announcement wait | 1 s     | how long Idle waits for an announcement before it returns to the loop |
+| Constant          | Value   | Meaning                                                      |
+|-------------------|---------|--------------------------------------------------------------|
+| queue size        | 256 MiB | payloads in the queue                                        |
+| `MAX_HEADERS`     | 2000    | headers in one `headers` message                             |
+| peer wait         | 1 s     | how long ChoosePeer waits before it looks for a peer again   |
+| announcement wait | 1 s     | how long Idle waits before it looks at the empty queue again |
 
 ## Context
 
@@ -218,7 +219,6 @@ also emit `CandidateDropped`, back to Idle; those edges are left out of the diag
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> Idle: NoAnnouncement
     Idle --> Idle: AnnouncementDropped
     Idle --> LocateHeaders: HeadersRequired
     Idle --> DownloadBlocks: CandidateFound
@@ -232,7 +232,6 @@ stateDiagram-v2
 
 | Event                 | Emitted by                           | When                                                                                                                                     |
 |-----------------------|--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `NoAnnouncement`      | Idle                                 | no announcement within the [announcement wait](#constants)                                                                               |
 | `AnnouncementDropped` | Idle                                 | empty `headers`, a known invalid block in `headers`, or an `inv` with no eligible hash                                                   |
 | `HeadersRequired`     | Idle                                 | an eligible block hash from `inv`, or `headers` whose first parent is unknown                                                            |
 | `MoreHeaders`         | LocateHeaders, DownloadHeaders       | an answer of 2000 headers without H                                                                                                      |
@@ -248,10 +247,10 @@ machine works on a candidate.
 
 ### Idle
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Drops the data of the previous candidate. Waits for the next block announcement from the [queue](#queue), for at most the [announcement wait](#constants), and takes it. For a nonempty `headers` message with no known invalid block, its peer becomes the machine's peer and H is its last header's hash. Idle looks up the first header's parent with `chain.header`. If it is stored, the announced headers are complete, handled as below. |
-| Emits       | `NoAnnouncement` when none arrived. `AnnouncementDropped` for empty `headers`, a known invalid block in `headers` or an `inv` with no eligible hash. `HeadersRequired` with H when the parent is not stored or H came from `inv`. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)).                                                                      |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Drops the data of the previous candidate. Takes the next block announcement from the [queue](#queue). If the queue is empty, returns `Wait` with the [announcement wait](#constants). For a nonempty `headers` message with no known invalid block, its peer becomes the machine's peer and H is its last header's hash. Idle looks up the first header's parent with `chain.header`. If it is stored, the announced headers are complete, handled as below. |
+| Emits       | `AnnouncementDropped` for empty `headers`, a known invalid block in `headers` or an `inv` with no eligible hash. `HeadersRequired` with H when the parent is not stored or H came from `inv`. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)).                                                                                                                       |
 
 For `inv`, Idle scans backwards for the last `MSG_BLOCK` it can follow, skipping known invalid blocks and stored
 headers with no more chain work than the tip. The announcing peer becomes the machine's peer and the selected

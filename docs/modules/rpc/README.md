@@ -1,7 +1,7 @@
 # rpc
 
-`rpc` lets clients on the same computer query and control the node with JSON-RPC 2.0. It has no state and no store: every
-method is a call to [net](../net/README.md#interface), [chain](../chain/README.md#interface) or
+`rpc` lets clients on the same computer query and control the node with JSON-RPC 2.0. It has no state and no store:
+every method is a call to [net](../net/README.md#interface), [chain](../chain/README.md#interface) or
 [block-sync](../block-sync/README.md#interface). The methods are Vakthund's own, not Bitcoin Core's.
 
 ---
@@ -36,10 +36,10 @@ optional. A header, block, coin or peer that is not found is the result `null`, 
 
 ### Node
 
-| Method       | Parameters | Result                                                                                                                |
-|--------------|------------|-----------------------------------------------------------------------------------------------------------------------|
-| `get_status` | —          | `network`, and `sync` with `mode` and `state` ([status](../block-sync/README.md#status)), `null` until it has started |
-| `stop`       | —          | `null`; the node then shuts down ([lifecycle](../../architecture/overview.md#lifecycle))                              |
+| Method       | Parameters | Result                                                                                                                   |
+|--------------|------------|--------------------------------------------------------------------------------------------------------------------------|
+| `get_status` | —          | `network`, and `sync` with `mode` and `state` ([status](../block-sync/README.md#interface)), `null` until it has started |
+| `stop`       | —          | `null`; the node then shuts down ([lifecycle](../../architecture/overview.md#lifecycle))                                 |
 
 ### Chain
 
