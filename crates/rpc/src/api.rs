@@ -60,18 +60,27 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
                 ));
             }
         };
-        let is_notification = value.get("id").is_none();
+        // Serde would also read a request from an array of its fields.
+        if !value.is_object() {
+            return Some(JsonRpcResponse::error(
+                Value::Null,
+                RpcError::invalid_request(
+                    "a request must be a JSON object; batches are not supported",
+                ),
+            ));
+        }
+        let id = value.get("id").cloned();
         let request: JsonRpcRequest = match serde_json::from_value(value) {
             Ok(request) => request,
             Err(error) => {
                 return Some(JsonRpcResponse::error(
-                    Value::Null,
+                    id.unwrap_or(Value::Null),
                     RpcError::invalid_request(error.to_string()),
                 ));
             }
         };
         let reply = self.dispatch(request).await;
-        (!is_notification).then_some(reply)
+        id.is_some().then_some(reply)
     }
 
     /// Dispatches a parsed JSON-RPC 2.0 request to the matching RPC method.
