@@ -125,7 +125,7 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
     }
 
     pub async fn get_status(&self) -> Result<GetStatusResult, RpcError> {
-        let sync = self.block_sync.status().await;
+        let sync = self.block_sync.status();
         Ok(GetStatusResult::new(self.network, sync))
     }
 

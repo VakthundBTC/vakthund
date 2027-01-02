@@ -18,7 +18,7 @@ use crate::error::Error;
 use crate::machine::{Fork, Mode, Outcome, StateMachine};
 use crate::{MAX_HEADERS, locator_heights};
 
-/// How long Idle waits for an announcement before the loop gets control to handle commands.
+/// How long Idle waits for an announcement before the loop gets control.
 const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]

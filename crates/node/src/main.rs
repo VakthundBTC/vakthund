@@ -6,7 +6,6 @@ use std::process::{self, ExitCode};
 use std::sync::Arc;
 
 use block_sync::BlockSync;
-use interfaces::block_sync::BlockSync as _;
 use interfaces::chain::{Chain as _, ChainError};
 use interfaces::net::{Net, NetError};
 use net::NetManager;
@@ -83,15 +82,15 @@ async fn run(config: Config) -> Result<(), NodeError> {
         config.network,
         announcements_rx,
     );
-    let sync_handle = block_sync.handle();
 
     let node_stop = CancellationToken::new();
     let rpc_stop = CancellationToken::new();
+    let sync_stop = CancellationToken::new();
     let rpc_service = Arc::new(RpcService::new(
         config.network,
         Arc::clone(&net),
         chain_handle.clone(),
-        sync_handle.clone(),
+        block_sync.handle(),
         node_stop.clone(),
     ));
     let unix_rpc = UnixRpcServer::bind(rpc::socket_path(&dir), Arc::clone(&rpc_service)).await?;
@@ -102,7 +101,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
     };
 
     let mut chain_task = tokio::spawn(chain_workers.run());
-    let mut sync_task = tokio::spawn(block_sync.run());
+    let mut sync_task = tokio::spawn(block_sync.run(sync_stop.clone()));
     let net_for_task = Arc::clone(&net);
     let mut net_task = tokio::spawn(async move { net_for_task.run().await });
     let mut unix_rpc_task = tokio::spawn(unix_rpc.run(rpc_stop.clone()));
@@ -139,8 +138,9 @@ async fn run(config: Config) -> Result<(), NodeError> {
                 }
             }
         );
-        let ((), net_stop) = tokio::join!(sync_handle.stop(), net.stop());
-        let net_stop = net_stop.map_err(NodeError::from);
+        sync_stop.cancel();
+        // Also ends a request `block-sync` is can be waiting for
+        let net_stop = net.stop().await.map_err(NodeError::from);
         let net_res = if net_done {
             Ok(())
         } else {

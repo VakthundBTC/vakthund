@@ -1,16 +1,16 @@
 //! The loop (`docs/modules/block-sync/state-machines.md`, "The loop" and "Modes").
 
-use std::ops::ControlFlow;
-
 use bitcoin::{BlockHeight, Network};
+use interfaces::block_sync::SyncStatus;
 use interfaces::chain::Chain;
 use interfaces::net::Net;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::BlockSyncConfig;
 use crate::context::Context;
 use crate::error::Error;
-use crate::handle::{BlockSyncHandle, Command};
+use crate::handle::BlockSyncHandle;
 use crate::machine::{Machine, Mode, Outcome};
 use crate::queue::QueueReceiver;
 
@@ -18,8 +18,8 @@ use crate::queue::QueueReceiver;
 /// it; from then on the current machine owns it and hands it to the next on a mode change.
 pub struct BlockSync<N, C> {
     ctx: Context<N, C>,
-    commands: mpsc::UnboundedReceiver<Command>,
-    handle: BlockSyncHandle,
+    /// Published after every step; `None` until [`BlockSync::run`] has created the first machine.
+    status: watch::Sender<Option<SyncStatus>>,
 }
 
 impl<N: Net, C: Chain> BlockSync<N, C> {
@@ -30,18 +30,17 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         network: Network,
         announcements: QueueReceiver,
     ) -> Self {
-        let (sender, commands) = mpsc::unbounded_channel();
-
         Self {
             ctx: Context::new(net, chain, config, network, announcements),
-            commands,
-            handle: BlockSyncHandle { commands: sender },
+            status: watch::Sender::new(None),
         }
     }
 
-    /// Queries and stops the loop. Take it before [`BlockSync::run`], which consumes `self`.
+    /// Take it before [`BlockSync::run`], which consumes `self`.
     pub fn handle(&self) -> BlockSyncHandle {
-        self.handle.clone()
+        BlockSyncHandle {
+            status: self.status.subscribe(),
+        }
     }
 
     /// The machine of the mode `block-sync` starts in ("Modes"): IBD when the tip is the genesis
@@ -58,21 +57,15 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
         Machine::new(mode, ctx).await
     }
 
-    /// Runs the state-machine loop until [`interfaces::block_sync::BlockSync::stop`] is called or
-    /// a node failure occurs (`docs/architecture/overview.md`, "Lifecycle").
-    pub async fn run(self) -> Result<(), Error> {
-        let Self {
-            ctx, mut commands, ..
-        } = self;
+    /// Runs the state-machine loop until `stop` is cancelled or a node failure occurs
+    /// (`docs/architecture/overview.md`, "Lifecycle"). `stop` is checked only between steps, so a
+    /// step always finishes: a `connect_block` or `disconnect_tip` must not be abandoned.
+    pub async fn run(self, stop: CancellationToken) -> Result<(), Error> {
+        let Self { ctx, status } = self;
         let mut machine = Self::init_machine(ctx).await?;
+        status.send_replace(Some(machine.status()));
 
-        loop {
-            while let Ok(command) = commands.try_recv() {
-                if handle_command(&machine, command).is_break() {
-                    return Ok(());
-                }
-            }
-
+        while !stop.is_cancelled() {
             match machine.step().await? {
                 Outcome::Event(_) => {}
                 Outcome::Wait(delay) => tokio::time::sleep(delay).await,
@@ -80,16 +73,9 @@ impl<N: Net, C: Chain> BlockSync<N, C> {
                     machine = Machine::new(mode, machine.into_context()).await?;
                 }
             }
+            status.send_replace(Some(machine.status()));
         }
-    }
-}
 
-fn handle_command<N: Net, C: Chain>(machine: &Machine<N, C>, command: Command) -> ControlFlow<()> {
-    match command {
-        Command::Status(reply) => {
-            let _ = reply.send(machine.status());
-            ControlFlow::Continue(())
-        }
-        Command::Stop => ControlFlow::Break(()),
+        Ok(())
     }
 }
