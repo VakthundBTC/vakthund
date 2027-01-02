@@ -14,4 +14,4 @@ pub use config::RpcConfig;
 pub use error::{Error, RpcError};
 pub use jsonrpsee::core::client::Error as ClientError;
 pub use server::RpcServer;
-pub use unix::{SOCKET_NAME, UnixRpcServer, socket_path};
+pub use unix::{UnixRpcServer, socket_path};

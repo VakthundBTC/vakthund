@@ -7,15 +7,7 @@ use std::path::PathBuf;
 use interfaces::chain::ChainError;
 use interfaces::net::NetError;
 use jsonrpsee::types::ErrorObjectOwned;
-
-/// Standard JSON-RPC 2.0 error codes.
-pub const INVALID_PARAMS: i32 = -32602;
-pub const INTERNAL_ERROR: i32 = -32603;
-
-/// Domain-level application error codes.
-pub const PEER_NOT_FOUND: i32 = -1;
-pub const PEER_STILL_CONNECTED: i32 = -2;
-pub const PEER_ID_COLLISION: i32 = -3;
+use jsonrpsee::types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE};
 
 /// Fatal server errors (bind or serve failure).
 #[derive(Debug, thiserror::Error)]
@@ -33,53 +25,32 @@ pub enum Error {
     Serve(io::Error),
 }
 
-/// Error returned inside a JSON-RPC 2.0 error response.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("rpc error {code}: {message}")]
-pub struct RpcError {
-    pub code: i32,
-    pub message: String,
+/// The error of a call.
+#[derive(Debug, thiserror::Error)]
+pub enum RpcError {
+    #[error("{0}")]
+    InvalidParams(String),
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+    #[error(transparent)]
+    Net(#[from] NetError),
 }
 
 impl RpcError {
-    pub fn new(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
+    /// `docs/modules/rpc/README.md`, "Errors".
+    fn code(&self) -> i32 {
+        match self {
+            Self::InvalidParams(_) => INVALID_PARAMS_CODE,
+            Self::Net(NetError::UnknownPeer(_)) => -1,
+            Self::Net(NetError::StillConnected(_)) => -2,
+            Self::Net(NetError::IdCollision { .. }) => -3,
+            Self::Chain(_) | Self::Net(_) => INTERNAL_ERROR_CODE,
         }
-    }
-
-    pub fn invalid_params(message: impl Into<String>) -> Self {
-        Self::new(INVALID_PARAMS, message)
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(INTERNAL_ERROR, message)
     }
 }
 
 impl From<RpcError> for ErrorObjectOwned {
     fn from(error: RpcError) -> Self {
-        Self::owned(error.code, error.message, None::<()>)
-    }
-}
-
-impl From<ChainError> for RpcError {
-    fn from(error: ChainError) -> Self {
-        Self::internal(error.to_string())
-    }
-}
-
-impl From<NetError> for RpcError {
-    fn from(error: NetError) -> Self {
-        match error {
-            NetError::UnknownPeer(_) => Self::new(PEER_NOT_FOUND, error.to_string()),
-            NetError::StillConnected(_) => Self::new(PEER_STILL_CONNECTED, error.to_string()),
-            NetError::IdCollision { .. } => Self::new(PEER_ID_COLLISION, error.to_string()),
-            NetError::Timeout
-            | NetError::Disconnected
-            | NetError::NotConnected(_)
-            | NetError::Storage(_) => Self::internal(error.to_string()),
-        }
+        Self::owned(error.code(), error.to_string(), None::<()>)
     }
 }

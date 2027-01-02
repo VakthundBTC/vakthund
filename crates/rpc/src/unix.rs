@@ -1,12 +1,13 @@
 //! The RPC server on the local Unix domain socket.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use axum::Router;
+use axum::serve::Listener;
 use jsonrpsee::server::Methods;
+use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
@@ -14,82 +15,84 @@ use crate::config::RpcConfig;
 use crate::error::Error;
 use crate::server::{router, serve};
 
-/// Socket filename created under `<datadir>/<network>/`.
-pub const SOCKET_NAME: &str = "vakthund.sock";
-
-/// Canonical Unix socket path for a network directory (`<datadir>/<network>/vakthund.sock`).
+/// The socket's path in a network's directory: `<datadir>/<network>/vakthund.sock`.
 pub fn socket_path(dir: &Path) -> PathBuf {
-    dir.join(SOCKET_NAME)
-}
-
-/// Removes the socket file when the server exits or is dropped.
-struct SocketGuard(PathBuf);
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+    dir.join("vakthund.sock")
 }
 
 pub struct UnixRpcServer {
-    listener: UnixListener,
+    socket: UnixSocket,
     router: Router,
-    _guard: SocketGuard,
 }
 
 impl UnixRpcServer {
-    /// Binds a Unix socket at `path`. Fails if another instance is already listening; replaces a
-    /// stale socket left behind after a crash.
+    /// Opens the socket at `path`. Fails if another program is listening on it.
     pub async fn bind(path: PathBuf, config: &RpcConfig, methods: Methods) -> Result<Self, Error> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::BindUnix {
-                path: path.clone(),
-                source,
-            })?;
-        }
-
-        if path.exists() {
-            match UnixStream::connect(&path).await {
-                Ok(_) => return Err(Error::SocketInUse(path)),
-                Err(source) => match source.kind() {
-                    ErrorKind::ConnectionRefused => {
-                        fs::remove_file(&path).map_err(|source| Error::BindUnix {
-                            path: path.clone(),
-                            source,
-                        })?;
-                    }
-                    ErrorKind::NotFound => {}
-                    _ => {
-                        return Err(Error::BindUnix { path, source });
-                    }
-                },
-            }
-        }
-
-        let listener = UnixListener::bind(&path).map_err(|source| Error::BindUnix {
-            path: path.clone(),
-            source,
-        })?;
-
-        let guard = SocketGuard(path.clone());
-
-        // Restrict socket access to the user running the node.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            Error::BindUnix {
-                path: path.clone(),
-                source,
-            }
-        })?;
-
         Ok(Self {
-            listener,
+            socket: UnixSocket::bind(path).await?,
             router: router(config, methods),
-            _guard: guard,
         })
     }
 
     /// Runs until `shutdown` is cancelled or the server fails.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), Error> {
-        serve(self.listener, self.router, shutdown).await
+        serve(self.socket, self.router, shutdown).await
+    }
+}
+
+/// A listening socket that only the user running the node can open. Dropping it removes its file.
+struct UnixSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl UnixSocket {
+    async fn bind(path: PathBuf) -> Result<Self, Error> {
+        let failed = |source| Error::BindUnix {
+            path: path.clone(),
+            source,
+        };
+
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(failed)?;
+        }
+
+        match UnixStream::connect(&path).await {
+            Ok(_) => return Err(Error::SocketInUse(path)),
+            Err(error) => match error.kind() {
+                io::ErrorKind::NotFound => {}
+                // Left behind by a crash.
+                io::ErrorKind::ConnectionRefused => fs::remove_file(&path).map_err(failed)?,
+                _ => return Err(failed(error)),
+            },
+        }
+
+        let listener = UnixListener::bind(&path).map_err(failed)?;
+        let socket = Self {
+            listener,
+            path: path.clone(),
+        };
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+        Ok(socket)
+    }
+}
+
+impl Drop for UnixSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Listener for UnixSocket {
+    type Io = UnixStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        Listener::accept(&mut self.listener).await
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
     }
 }

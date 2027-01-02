@@ -32,16 +32,16 @@ pub trait Api {
     async fn get_tip(&self) -> Result<GetTipResult, RpcError>;
 
     #[method(name = "get_header", param_kind = map)]
-    async fn get_header(&self, hash: String) -> Result<Option<GetHeaderResult>, RpcError>;
+    async fn get_header(&self, hash: BlockHash) -> Result<Option<GetHeaderResult>, RpcError>;
 
     #[method(name = "get_header_at", param_kind = map)]
     async fn get_header_at(&self, height: u32) -> Result<Option<GetHeaderResult>, RpcError>;
 
     #[method(name = "get_block", param_kind = map)]
-    async fn get_block(&self, hash: String) -> Result<Option<GetBlockResult>, RpcError>;
+    async fn get_block(&self, hash: BlockHash) -> Result<Option<GetBlockResult>, RpcError>;
 
     #[method(name = "get_coin", param_kind = map)]
-    async fn get_coin(&self, txid: String, vout: u32) -> Result<Option<GetCoinResult>, RpcError>;
+    async fn get_coin(&self, txid: Txid, vout: u32) -> Result<Option<GetCoinResult>, RpcError>;
 
     #[method(name = "get_peers", param_kind = map)]
     async fn get_peers(
@@ -120,8 +120,8 @@ where
         Ok(self.chain.tip().await?.into())
     }
 
-    async fn get_header(&self, hash: String) -> Result<Option<GetHeaderResult>, RpcError> {
-        let entry = self.chain.header(parse_block_hash(&hash)?).await?;
+    async fn get_header(&self, hash: BlockHash) -> Result<Option<GetHeaderResult>, RpcError> {
+        let entry = self.chain.header(hash).await?;
         Ok(entry.map(GetHeaderResult::from))
     }
 
@@ -130,13 +130,12 @@ where
         Ok(entry.map(GetHeaderResult::from))
     }
 
-    async fn get_block(&self, hash: String) -> Result<Option<GetBlockResult>, RpcError> {
-        let block = self.chain.block(parse_block_hash(&hash)?).await?;
+    async fn get_block(&self, hash: BlockHash) -> Result<Option<GetBlockResult>, RpcError> {
+        let block = self.chain.block(hash).await?;
         Ok(block.map(GetBlockResult::from))
     }
 
-    async fn get_coin(&self, txid: String, vout: u32) -> Result<Option<GetCoinResult>, RpcError> {
-        let txid = parse_txid(&txid)?;
+    async fn get_coin(&self, txid: Txid, vout: u32) -> Result<Option<GetCoinResult>, RpcError> {
         let coin = self.chain.coin(OutPoint { txid, vout }).await?;
         Ok(coin.map(GetCoinResult::from))
     }
@@ -174,14 +173,6 @@ where
     }
 }
 
-fn parse_block_hash(text: &str) -> Result<BlockHash, RpcError> {
-    BlockHash::from_str(text).map_err(|error| RpcError::invalid_params(error.to_string()))
-}
-
-fn parse_txid(text: &str) -> Result<Txid, RpcError> {
-    Txid::from_str(text).map_err(|error| RpcError::invalid_params(error.to_string()))
-}
-
 fn parse_peer_id(text: &str) -> Result<PeerId, RpcError> {
-    PeerId::from_str(text).map_err(|error| RpcError::invalid_params(error.to_string()))
+    PeerId::from_str(text).map_err(|error| RpcError::InvalidParams(error.to_string()))
 }

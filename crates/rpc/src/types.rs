@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use bitcoin::encoding::encode_to_vec;
 use bitcoin::pow::Work;
-use bitcoin::{Block, Network};
+use bitcoin::{Block, BlockHash, Network, TxMerkleNode, Txid};
 use interfaces::block_sync::{SyncMode, SyncStatus};
 use interfaces::chain::{Coin, HeaderEntry, Tip};
 use interfaces::net::{Peer, PeerFeatures, PeerState};
@@ -60,7 +60,7 @@ impl GetStatusResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetTipResult {
-    pub hash: String,
+    pub hash: BlockHash,
     pub height: u32,
     pub chain_work: String,
 }
@@ -68,7 +68,7 @@ pub struct GetTipResult {
 impl From<Tip> for GetTipResult {
     fn from(tip: Tip) -> Self {
         Self {
-            hash: tip.hash.to_string(),
+            hash: tip.hash,
             height: tip.height.to_u32(),
             chain_work: encode_work(tip.chain_work),
         }
@@ -77,13 +77,13 @@ impl From<Tip> for GetTipResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetHeaderResult {
-    pub hash: String,
+    pub hash: BlockHash,
     pub height: u32,
     pub chain_work: String,
     pub has_block: bool,
     pub version: i32,
-    pub prev_blockhash: String,
-    pub merkle_root: String,
+    pub prev_blockhash: BlockHash,
+    pub merkle_root: TxMerkleNode,
     pub time: u32,
     pub bits: String,
     pub nonce: u32,
@@ -93,13 +93,13 @@ impl From<HeaderEntry> for GetHeaderResult {
     fn from(entry: HeaderEntry) -> Self {
         let header = entry.header;
         Self {
-            hash: header.block_hash().to_string(),
+            hash: header.block_hash(),
             height: entry.height.to_u32(),
             chain_work: encode_work(entry.chain_work),
             has_block: entry.has_block,
             version: header.version.to_consensus(),
-            prev_blockhash: header.prev_blockhash.to_string(),
-            merkle_root: header.merkle_root.to_string(),
+            prev_blockhash: header.prev_blockhash,
+            merkle_root: header.merkle_root,
             time: header.time.to_u32(),
             bits: format!("{:08x}", header.bits.to_consensus_u32()),
             nonce: header.nonce,
@@ -109,15 +109,15 @@ impl From<HeaderEntry> for GetHeaderResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetBlockResult {
-    pub hash: String,
+    pub hash: BlockHash,
     pub version: i32,
-    pub prev_blockhash: String,
-    pub merkle_root: String,
+    pub prev_blockhash: BlockHash,
+    pub merkle_root: TxMerkleNode,
     pub time: u32,
     pub bits: String,
     pub nonce: u32,
     pub tx_count: usize,
-    pub txids: Vec<String>,
+    pub txids: Vec<Txid>,
     pub hex: String,
 }
 
@@ -125,15 +125,12 @@ impl From<Block> for GetBlockResult {
     fn from(block: Block) -> Self {
         let hex = encode_hex(&encode_to_vec(&block));
         let (header, transactions) = block.as_parts();
-        let txids = transactions
-            .iter()
-            .map(|tx| tx.compute_txid().to_string())
-            .collect();
+        let txids = transactions.iter().map(|tx| tx.compute_txid()).collect();
         Self {
-            hash: header.block_hash().to_string(),
+            hash: header.block_hash(),
             version: header.version.to_consensus(),
-            prev_blockhash: header.prev_blockhash.to_string(),
-            merkle_root: header.merkle_root.to_string(),
+            prev_blockhash: header.prev_blockhash,
+            merkle_root: header.merkle_root,
             time: header.time.to_u32(),
             bits: format!("{:08x}", header.bits.to_consensus_u32()),
             nonce: header.nonce,

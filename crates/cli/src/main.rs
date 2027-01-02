@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bitcoin::{Network, TestnetVersion};
+use bitcoin::{BlockHash, Network, TestnetVersion, Txid};
 use clap::{Parser, Subcommand, ValueEnum};
 use rpc::types::PeerStateInfo;
 use rpc::{ApiClient as _, ClientError, RpcClient};
@@ -69,13 +69,13 @@ enum Command {
     /// Show the active chain tip.
     Tip,
     /// Fetch a stored header by block hash.
-    Header { hash: String },
+    Header { hash: BlockHash },
     /// Fetch the active-chain header at a height.
     HeaderAt { height: u32 },
     /// Fetch a stored block by hash.
-    Block { hash: String },
+    Block { hash: BlockHash },
     /// Fetch an unspent output by outpoint.
-    Coin { txid: String, vout: u32 },
+    Coin { txid: Txid, vout: u32 },
     /// List known peers.
     Peers {
         #[arg(long, value_enum)]

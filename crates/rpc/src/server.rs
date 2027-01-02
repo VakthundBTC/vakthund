@@ -81,7 +81,8 @@ impl RpcServer {
     }
 }
 
-/// Runs until `shutdown` is cancelled, then lets requests in progress finish for a bounded time.
+/// Runs until `shutdown` is cancelled and the requests in progress are answered, or `STOP_TIMEOUT`
+/// has passed since.
 pub(crate) async fn serve<L>(
     listener: L,
     router: Router,
@@ -91,16 +92,16 @@ where
     L: Listener,
     L::Addr: Debug,
 {
-    let server = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-        .into_future();
-    tokio::pin!(server);
+    let server =
+        axum::serve(listener, router).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+
+    let deadline = async {
+        shutdown.cancelled().await;
+        time::sleep(STOP_TIMEOUT).await;
+    };
 
     tokio::select! {
-        result = &mut server => result.map_err(Error::Serve),
-        () = shutdown.cancelled() => match time::timeout(STOP_TIMEOUT, &mut server).await {
-            Ok(result) => result.map_err(Error::Serve),
-            Err(_) => Ok(()),
-        },
+        result = server.into_future() => result.map_err(Error::Serve),
+        () = deadline => Ok(()),
     }
 }

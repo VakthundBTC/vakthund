@@ -138,6 +138,7 @@ async fn run(config: Config) -> Result<(), NodeError> {
 
     let unix_rpc =
         UnixRpcServer::bind(rpc::socket_path(&dir), &config.rpc, rpc_methods.clone()).await?;
+
     let tcp_rpc = if config.rpc.enabled {
         Some(RpcServer::bind(&config.rpc, config.network, rpc_methods).await?)
     } else {
