@@ -9,13 +9,12 @@ use bitcoin::encoding::encode_to_vec;
 use bitcoin::{Block, BlockHash};
 use bitcoin_p2p_messages::message::{HeadersMessage, InventoryPayload};
 use bitcoin_p2p_messages::message_blockdata::{GetHeadersMessage, Inventory};
-use interfaces::net::{Blocks, NetError};
+use interfaces::net::{Blocks, Command, NetError};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::connection::{PROTOCOL_VERSION, decode};
 use crate::error::Error;
-use crate::routing::Command;
 
 pub struct HeadersResponse(Vec<Header>);
 

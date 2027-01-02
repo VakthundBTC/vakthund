@@ -14,7 +14,7 @@ flowchart LR
         q[["block-sync queue"]]
     end
     peers <-- " TCP " --> net
-    net -- " header announcements " --> q
+    net -- " block announcements " --> q
     q --> bs
     bs == " peers CRUD, requests " ==> net
     bs == " headers / blocks / tip CRUD,<br/>validation " ==> chain
@@ -22,11 +22,11 @@ flowchart LR
 
 | Interaction                                                | Kind            | Direction              |
 |------------------------------------------------------------|-----------------|------------------------|
-| Header announcements                                       | in-memory queue | `net` → `block-sync`   |
+| Block announcements                                        | in-memory queue | `net` → `block-sync`   |
 | Peers CRUD, requests to a peer that return its answer      | direct call     | `block-sync` → `net`   |
 | Header and block validation, CRUD for tip, headers, blocks | direct call     | `block-sync` → `chain` |
 
-`chain` calls no other module. `net` calls no other module; it only pushes header announcements into the `block-sync`
+`chain` calls no other module. `net` calls no other module; it only pushes block announcements into the `block-sync`
 queue.
 
 Queues between modules are bounded. Messages are never dropped from a queue: a full queue is a node failure, and the
@@ -57,16 +57,16 @@ The node is in one of three modes, owned by `block-sync`:
 
 ## Lifecycle
 
-Start-up: open `chain`, open `net` with the push side of the `block-sync` announcement queue, and start `chain`
-workers, `net`, and `block-sync` concurrently.
+Start-up: open `chain`, open `net` with the push side of the `block-sync` announcement queue, and start `net` and
+`block-sync` concurrently.
 
 Graceful shutdown (on `SIGINT`, `SIGTERM`, or any module returning a node failure), in reverse dependency order:
 
-1. Stop `block-sync` (`sync_handle.stop()`) and `net` (`net.stop()`) concurrently: `net` closes peer connections
+1. Stop `block-sync` (its stop signal) and `net` (`net.stop()`) concurrently: `net` closes peer connections
    within its stop timeout (unblocking any in-flight P2P request while keeping `keep_connected`), and `block-sync`
    finishes its current step and exits cleanly.
-2. Stop `chain` (`chain_handle.stop()`) and await its workers: each pool processes any request queued before `Stop` and
-   exits cleanly before the store closes. A fatal failure in any `chain` pool fails `Workers::run` immediately.
+2. `chain` has nothing to stop: it runs only inside the calls to it. A handler that is still running finishes before the
+   process exits.
 
 ## Configuration
 

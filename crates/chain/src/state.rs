@@ -2,13 +2,13 @@
 //! "Genesis").
 
 use std::path::Path;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::RwLock;
 
 use bitcoin::block::HeaderExt as _;
 use bitcoin::constants::genesis_block;
 use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHeight, BlockMtp, Network};
-use interfaces::chain::{ChainError, HeaderEntry};
+use interfaces::chain::{ChainError, ChainFailure, HeaderEntry};
 use store::{Store, StoreError, Table};
 
 use crate::ChainConfig;
@@ -20,14 +20,15 @@ use crate::tables::{Active, ActiveEntry, Blocks, Coins, Headers, Meta, MetaKey, 
 pub struct State {
     pub consensus: Consensus,
     pub store: Store,
-    pub index: RwLock<Index>,
+    /// Reached only through [`State::with_index`] and [`State::with_index_mut`].
+    index: RwLock<Index>,
 }
 
 impl State {
     /// Opens the `chain` store under `<dir>/chain/` and loads the index. On the first start, when
     /// there is no tip yet, writes the genesis.
     pub fn open(config: &ChainConfig, network: Network, dir: &Path) -> Result<Self, Error> {
-        let consensus = Consensus::new(network).ok_or(Error::UnsupportedNetwork(network))?;
+        let consensus = Consensus::new(network)?;
         let tables = [
             Coins::SPEC,
             Undo::SPEC,
@@ -48,12 +49,25 @@ impl State {
         })
     }
 
-    pub fn read_index(&self) -> Result<RwLockReadGuard<'_, Index>, ChainError> {
-        self.index.read().map_err(|_| ChainError::Stopped)
+    /// Runs `f` with the index locked for reading and returns its result. `f` must use only the
+    /// index it is given: locking the index again inside it can deadlock.
+    pub fn with_index<T>(
+        &self,
+        f: impl FnOnce(&Index) -> Result<T, ChainError>,
+    ) -> Result<T, ChainError> {
+        let index = self.index.read().map_err(|_| ChainFailure::Stopped)?;
+        f(&index)
     }
 
-    pub fn write_index(&self) -> Result<RwLockWriteGuard<'_, Index>, ChainError> {
-        self.index.write().map_err(|_| ChainError::Stopped)
+    /// As [`State::with_index`], with the index locked for writing. A handler that saves to the
+    /// store does it inside `f`, before it updates the index, so no other call sees the two
+    /// disagree.
+    pub fn with_index_mut<T>(
+        &self,
+        f: impl FnOnce(&mut Index) -> Result<T, ChainError>,
+    ) -> Result<T, ChainError> {
+        let mut index = self.index.write().map_err(|_| ChainFailure::Stopped)?;
+        f(&mut index)
     }
 }
 

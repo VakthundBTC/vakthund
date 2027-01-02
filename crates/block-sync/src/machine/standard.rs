@@ -7,9 +7,10 @@ use std::time::Duration;
 use bitcoin::block::Header;
 use bitcoin::encoding::decode_from_slice;
 use bitcoin::{BlockHash, BlockHeight};
-use bitcoin_p2p_messages::message::HeadersMessage;
+use bitcoin_p2p_messages::message::{HeadersMessage, InventoryPayload};
+use bitcoin_p2p_messages::message_blockdata::Inventory;
 use interfaces::chain::{Chain, ChainError};
-use interfaces::net::{Net, PeerId};
+use interfaces::net::{Command, Net, PeerId};
 use interfaces::queue::RoutedMessage;
 use tokio::time::timeout;
 
@@ -33,7 +34,7 @@ pub enum State {
 pub enum Event {
     NoAnnouncement,
     AnnouncementDropped,
-    AnnouncementParentUnknown,
+    HeadersRequired,
     MoreHeaders,
     CandidateFound,
     MoreBlocks,
@@ -44,7 +45,7 @@ pub struct StandardMachine<N, C> {
     ctx: Context<N, C>,
     /// The peer of the announcement being followed.
     peer: Option<PeerId>,
-    /// The last announced header, and the candidate once its headers are stored.
+    /// The announced block hash, and the candidate once its headers are stored.
     target: Option<BlockHash>,
     /// DownloadHeaders' headers collected.
     collected: Vec<Header>,
@@ -110,6 +111,14 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
     }
 
     async fn announced(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
+        match message.command {
+            Command::Headers => self.announced_headers(message).await,
+            Command::Inv => self.announced_block_hash(message).await,
+            _ => Ok(Outcome::Event(Event::AnnouncementDropped)),
+        }
+    }
+
+    async fn announced_headers(&mut self, message: RoutedMessage) -> Result<Outcome<Event>, Error> {
         // `net` decoded the payload before it pushed it, so this does not fail in practice.
         let Ok(headers) = decode_from_slice::<HeadersMessage>(&message.payload) else {
             return Ok(Outcome::Event(Event::AnnouncementDropped));
@@ -132,10 +141,42 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.target = Some(last.block_hash());
 
         if self.ctx.chain.header(first.prev_blockhash).await?.is_none() {
-            return Ok(Outcome::Event(Event::AnnouncementParentUnknown));
+            return Ok(Outcome::Event(Event::HeadersRequired));
         }
 
         self.store_candidate(headers).await
+    }
+
+    /// Follow the last relevant MSG_BLOCK with one locator for the batch.
+    async fn announced_block_hash(
+        &mut self,
+        message: RoutedMessage,
+    ) -> Result<Outcome<Event>, Error> {
+        let Ok(inventory) = decode_from_slice::<InventoryPayload>(&message.payload) else {
+            return Ok(Outcome::Event(Event::AnnouncementDropped));
+        };
+
+        let tip = self.ctx.chain.tip().await?;
+        for item in inventory.0.into_iter().rev() {
+            let Inventory::Block(hash) = item else {
+                continue;
+            };
+            if self.ctx.invalid_blocks.contains(&hash) {
+                continue;
+            }
+            // Skip stale announcements queued during IBD. A higher-work header may
+            // still need its block downloaded after a failed attempt.
+            if let Some(entry) = self.ctx.chain.header(hash).await?
+                && entry.chain_work <= tip.chain_work
+            {
+                continue;
+            }
+
+            self.peer = Some(message.peer);
+            self.target = Some(hash);
+            return Ok(Outcome::Event(Event::HeadersRequired));
+        }
+        Ok(Outcome::Event(Event::AnnouncementDropped))
     }
 
     /// LocateHeaders: asks for the headers up to `target` after a full locator of the active chain
@@ -357,7 +398,7 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
         Some(match (state, event) {
             (Idle, NoAnnouncement | AnnouncementDropped) => Idle,
             (_, CandidateDropped) => Idle,
-            (Idle, AnnouncementParentUnknown) => LocateHeaders,
+            (Idle, HeadersRequired) => LocateHeaders,
             (LocateHeaders | DownloadHeaders, MoreHeaders) => DownloadHeaders,
             (Idle | LocateHeaders | DownloadHeaders, CandidateFound) => DownloadBlocks,
             (DownloadBlocks, MoreBlocks) => DownloadBlocks,

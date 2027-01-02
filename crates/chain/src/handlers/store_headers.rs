@@ -6,12 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bitcoin::block::{Header, HeaderExt as _};
 use bitcoin::pow::{CompactTargetExt as _, TargetExt as _, Work};
 use bitcoin::{BlockHash, BlockHeight, BlockMtp, CompactTarget, Target};
-use interfaces::chain::{ChainError, HeaderEntry, ValidatedHeaders};
+use interfaces::chain::{ChainError, ChainFailure, HeaderEntry, ValidatedHeaders};
 
 use crate::consensus::{Consensus, MAX_FUTURE_BLOCK_TIME, MAX_TIMEWARP, MEDIAN_TIME_SPAN};
 use crate::handlers::StorageResultExt as _;
 use crate::index::Index;
-use crate::requests::StoreHeadersRequest;
 use crate::state::State;
 use crate::tables::Headers;
 
@@ -20,94 +19,126 @@ use crate::tables::Headers;
 /// `has_block`. One batch, then the index.
 pub fn store_headers(
     state: &State,
-    StoreHeadersRequest {
-        headers,
-        min_chain_work,
-    }: StoreHeadersRequest,
+    headers: &[Header],
+    min_chain_work: Option<Work>,
 ) -> Result<ValidatedHeaders, ChainError> {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| ChainError::Clock(error.to_string()))?;
-    let now = i64::try_from(since_epoch.as_secs())
-        .map_err(|error| ChainError::Clock(error.to_string()))?;
-    let first = headers
-        .first()
-        .ok_or_else(|| ChainError::invalid_header(0, "no-headers"))?;
-    // Only the single ordinary worker writes headers, so a read lock is enough for validation.
-    let (first_height, branch) = {
-        let index = state.read_index()?;
-        let parent = index
-            .header(&first.prev_blockhash)
-            .ok_or(ChainError::NotConnected)?
-            .clone();
-        let first_height = BlockHeight::from_u32(parent.height.to_u32() + 1);
-        let mut ctx = HeaderValidationContext::new(
-            &state.consensus,
-            &index,
-            (first.prev_blockhash, parent),
-            now,
-        );
-        for (position, header) in headers.iter().enumerate() {
-            ctx.add_header(header, position)?;
-        }
-        (first_height, ctx.into_branch())
-    };
-    let (last_height, last_chain_work) = branch
-        .last()
-        .map(|(_, last)| (last.height, last.chain_work))
-        .ok_or_else(|| ChainError::Storage("the branch is empty".into()))?;
-    if let Some(min_chain_work) = min_chain_work
-        && last_chain_work <= min_chain_work
-    {
-        return Err(ChainError::NotEnoughWork(last_chain_work));
-    }
+    // A read lock is enough for validation: headers are never removed, and those stored after it
+    // is released are skipped below.
+    let branch = state.with_index(|index| validate_headers(&state.consensus, index, headers))?;
+
+    let result = validate_last_chain_work(&branch, headers.len(), min_chain_work)?;
+
     if branch.len() > 1 {
-        // Held across the write, so no other call sees the store and the index disagree.
-        let mut index = state.write_index()?;
-        // Skip any header stored concurrently after the read lock was released, so `has_block` is
-        // never overwritten with `false`.
-        let new_entries: Vec<(BlockHash, HeaderEntry)> = branch
-            .into_iter()
-            .skip(1)
-            .filter(|(hash, _)| index.header(hash).is_none())
-            .collect();
-        if !new_entries.is_empty() {
+        state.with_index_mut(|index| {
+            // Skip any header stored concurrently after the read lock was released, so `has_block`
+            // is never overwritten with `false`.
+            let new_entries: Vec<(BlockHash, HeaderEntry)> = branch
+                .into_iter()
+                .skip(1)
+                .filter(|(hash, _)| index.header(hash).is_none())
+                .collect();
+
+            if new_entries.is_empty() {
+                return Ok(());
+            }
+
             let mut batch = state.store.batch();
             for (hash, entry) in &new_entries {
-                batch.put::<Headers>(hash, entry).or_storage()?;
+                batch.put::<Headers>(hash, entry).or_storage_err()?;
             }
-            batch.write().or_storage()?;
+            batch.write().or_storage_err()?;
+
             for (hash, entry) in new_entries {
                 index.insert_header(hash, entry);
             }
-        }
+
+            Ok(())
+        })?;
     }
+
+    Ok(result)
+}
+
+fn validate_headers(
+    consensus: &Consensus,
+    index: &Index,
+    headers: &[Header],
+) -> Result<Vec<(BlockHash, HeaderEntry)>, ChainError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| ChainFailure::Clock(error.to_string()))?
+        .as_secs();
+
+    let first = headers
+        .first()
+        .ok_or_else(|| ChainError::invalid_header(0, "no-headers"))?;
+
+    let parent = index
+        .header(&first.prev_blockhash)
+        .ok_or(ChainError::NotConnected)?
+        .clone();
+
+    let mut ctx =
+        HeaderValidationContext::new(consensus, index, (first.prev_blockhash, parent), now);
+
+    for (position, header) in headers.iter().enumerate() {
+        ctx.add_header(header, position)?;
+    }
+
+    Ok(ctx.into_branch())
+}
+
+fn validate_last_chain_work(
+    branch: &[(BlockHash, HeaderEntry)],
+    headers_number: usize,
+    min_chain_work: Option<Work>,
+) -> Result<ValidatedHeaders, ChainError> {
+    let headers_number =
+        u32::try_from(headers_number).map_err(|_| ChainError::storage("invalid headers_number"))?;
+
+    let last = branch
+        .last()
+        .ok_or_else(|| ChainError::storage("the branch is empty"))?;
+
+    let last_height = last.1.height.to_u32();
+    let last_chain_work = last.1.chain_work;
+
+    if min_chain_work.is_some_and(|min_chain_work| last_chain_work <= min_chain_work) {
+        return Err(ChainError::NotEnoughWork(last_chain_work));
+    }
+
+    if last_height < headers_number {
+        return Err(ChainError::storage(
+            "invalid branch: last height is less than number headers",
+        ));
+    }
+
     Ok(ValidatedHeaders {
-        first_height,
-        last_height,
-        last_chain_work,
+        first_height: BlockHeight::from_u32(last_height - headers_number + 1),
+        last_height: last.1.height,
+        last_chain_work: last.1.chain_work,
     })
 }
 
 struct HeaderValidationContext<'a> {
     consensus: &'a Consensus,
-    stored: &'a Index,
+    index: &'a Index,
     /// The last stored header, then this call's new headers, in chain order. The last entry is the
     /// parent of the next header.
     branch: Vec<(BlockHash, HeaderEntry)>,
-    now: i64,
+    now: u64,
 }
 
 impl<'a> HeaderValidationContext<'a> {
     fn new(
         consensus: &'a Consensus,
-        stored: &'a Index,
+        index: &'a Index,
         root: (BlockHash, HeaderEntry),
-        now: i64,
+        now: u64,
     ) -> Self {
         Self {
             consensus,
-            stored,
+            index,
             branch: vec![root],
             now,
         }
@@ -120,19 +151,17 @@ impl<'a> HeaderValidationContext<'a> {
     /// Checks continuity, advances the branch root for headers already stored, and validates and
     /// appends new headers.
     fn add_header(&mut self, header: &Header, index: usize) -> Result<(), ChainError> {
-        if self
-            .branch
-            .last()
-            .is_none_or(|(parent_hash, _)| *parent_hash != header.prev_blockhash)
-        {
+        if self.parent_blockhash()? != &header.prev_blockhash {
             return Err(ChainError::invalid_header(
                 index,
                 "non-continuous headers sequence",
             ));
         }
+
         let hash = header.block_hash();
+
         // The header can already be stored, so the index is checked first.
-        match self.stored.header(&hash) {
+        match self.index.header(&hash) {
             // A stored header's parent is stored too, so the stored headers come before the new
             // ones, and the branch holds only the previous stored header.
             Some(entry) => self.branch = vec![(hash, entry.clone())],
@@ -145,10 +174,19 @@ impl<'a> HeaderValidationContext<'a> {
     }
 
     fn parent(&self) -> Result<&HeaderEntry, ChainError> {
-        self.branch
+        let (_, parent) = self
+            .branch
             .last()
-            .map(|(_, entry)| entry)
-            .ok_or_else(|| ChainError::Storage("the branch is empty".into()))
+            .ok_or_else(|| ChainError::storage("the branch is empty"))?;
+        Ok(parent)
+    }
+
+    fn parent_blockhash(&self) -> Result<&BlockHash, ChainError> {
+        let (blockhash, _) = self
+            .branch
+            .last()
+            .ok_or_else(|| ChainError::storage("the branch is empty"))?;
+        Ok(blockhash)
     }
 
     /// Bitcoin Core's `CheckBlockHeader` and `ContextualCheckBlockHeader`, in its order.
@@ -180,15 +218,19 @@ impl<'a> HeaderValidationContext<'a> {
         index: usize,
     ) -> Result<(), ChainError> {
         let target = Target::from_compact(new_header.bits).unwrap_or(Target::ZERO);
+
         let meets_target = target != Target::ZERO
             && target <= self.consensus.params.max_attainable_target
             && target.is_met_by(hash);
+
         if !meets_target {
             return Err(ChainError::invalid_header(index, "high-hash"));
         }
+
         if new_header.bits != self.required_bits(new_header)? {
             return Err(ChainError::invalid_header(index, "bad-diffbits"));
         }
+
         Ok(())
     }
 
@@ -196,51 +238,84 @@ impl<'a> HeaderValidationContext<'a> {
     fn required_bits(&self, new_header: &Header) -> Result<CompactTarget, ChainError> {
         let parent = self.parent()?;
         let interval = self.consensus.params.difficulty_adjustment_interval();
-        if !(parent.height.to_u32() + 1).is_multiple_of(interval) {
+
+        let is_difficulty_change = (parent.height.to_u32() + 1).is_multiple_of(interval);
+
+        // Check if the difficulty was adjusted at this block
+        if !is_difficulty_change {
             if !self.consensus.params.allow_min_difficulty_blocks {
+                // Mainnet and Signet: the difficulty stays the same
                 return Ok(parent.header.bits);
             }
-            let pow_limit = self
-                .consensus
-                .params
-                .max_attainable_target
-                .to_compact_lossy();
-            // Testnet's min-difficulty rule: a header more than 20 minutes after its parent may
-            // use the proof-of-work limit. The sum saturates instead of overflowing, as Bitcoin
-            // Core's 64-bit sum is then above every header time.
-            if new_header.time.to_u32()
-                > parent
-                    .header
-                    .time
-                    .to_u32()
-                    .saturating_add(self.consensus.params.pow_target_spacing * 2)
-            {
-                return Ok(pow_limit);
-            }
-            // The bits of the last header not mined under the min-difficulty rule.
-            let entry = self
-                .ancestors()
-                .find(|entry| {
-                    entry.height == BlockHeight::ZERO
-                        || entry.height.to_u32().is_multiple_of(interval)
-                        || entry.header.bits != pow_limit
-                })
-                .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
-            return Ok(entry.header.bits);
+
+            return self.min_difficulty_block_bits(new_header, parent, interval);
         }
-        // A retarget height is a positive multiple of the interval, so this cannot underflow.
-        let first_height = BlockHeight::from_u32(parent.height.to_u32() - (interval - 1));
+
+        self.next_difficulty_required_bits(parent, interval)
+    }
+
+    /// For testnet networks with `allow_min_difficulty_blocks`
+    fn min_difficulty_block_bits(
+        &self,
+        new_header: &Header,
+        parent: &HeaderEntry,
+        interval: u32,
+    ) -> Result<CompactTarget, ChainError> {
+        let pow_limit = self
+            .consensus
+            .params
+            .max_attainable_target
+            .to_compact_lossy();
+
+        // Testnet's min-difficulty rule: a header more than 20 minutes after its parent may
+        // use the proof-of-work limit. The sum saturates instead of overflowing, as Bitcoin
+        // Core's 64-bit sum is then above every header time.
+        if new_header.time.to_u32()
+            > parent
+                .header
+                .time
+                .to_u32()
+                .saturating_add(self.consensus.params.pow_target_spacing * 2)
+        {
+            return Ok(pow_limit);
+        }
+
+        // The bits of the last header not mined under the min-difficulty rule.
+        let entry = self
+            .ancestors()
+            .find(|entry| {
+                entry.height == BlockHeight::ZERO
+                    || entry.height.to_u32().is_multiple_of(interval)
+                    || entry.header.bits != pow_limit
+            })
+            .ok_or_else(|| ChainError::storage("an ancestor of a header is missing"))?;
+
+        Ok(entry.header.bits)
+    }
+
+    fn next_difficulty_required_bits(
+        &self,
+        parent: &HeaderEntry,
+        interval: u32,
+    ) -> Result<CompactTarget, ChainError> {
+        let steps = usize::try_from(interval - 1)
+            .map_err(|_| ChainError::storage("retarget interval overflow"))?;
+
         let first = self
-            .ancestor(first_height)
-            .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
+            .ancestors()
+            .nth(steps)
+            .ok_or_else(|| ChainError::storage("an ancestor of a header is missing"))?;
+
         let timespan =
             i64::from(parent.header.time.to_u32()) - i64::from(first.header.time.to_u32());
+
         // BIP94 starts from the first header of the period: it cannot use the min-difficulty rule.
         let bits = if self.consensus.params.enforce_bip94 {
             first.header.bits
         } else {
             parent.header.bits
         };
+
         Ok(CompactTarget::from_next_work_required(
             bits,
             timespan,
@@ -250,21 +325,25 @@ impl<'a> HeaderValidationContext<'a> {
 
     fn check_time(&self, new_header: &Header, index: usize) -> Result<(), ChainError> {
         let parent = self.parent()?;
-        // Signed, so differences of times can be negative.
-        let time = i64::from(new_header.time.to_u32());
-        let median_time_past = self
-            .median_time_past()
-            .ok_or_else(|| ChainError::Storage("an ancestor of a header is missing".into()))?;
-        if time <= i64::from(median_time_past.to_u32()) {
+        let time = u64::from(new_header.time.to_u32());
+
+        // 1. The time must be later than the median time of the previous 11 blocks
+        if time <= u64::from(self.median_time_past().to_u32()) {
             return Err(ChainError::invalid_header(index, "time-too-old"));
         }
+
+        // 2. Only for BIP94 (testnet4) and the first block of a 2016-block period.
+        // Its time can't be more than 10 minutes (MAX_TIMEWARP) before its parent's.
         let interval = self.consensus.params.difficulty_adjustment_interval();
+
         if self.consensus.params.enforce_bip94
             && (parent.height.to_u32() + 1).is_multiple_of(interval)
-            && time < i64::from(parent.header.time.to_u32()) - MAX_TIMEWARP
+            && time + MAX_TIMEWARP < u64::from(parent.header.time.to_u32())
         {
             return Err(ChainError::invalid_header(index, "time-timewarp-attack"));
         }
+
+        // 3. The time can't be more than 2 hours ahead of our own clock
         if time > self.now + MAX_FUTURE_BLOCK_TIME {
             return Err(ChainError::invalid_header(index, "time-too-new"));
         }
@@ -298,51 +377,27 @@ impl<'a> HeaderValidationContext<'a> {
         let before = self
             .branch
             .first()
-            .and_then(|(_, first)| self.stored.header(&first.header.prev_blockhash));
+            .and_then(|(_, first)| self.index.header(&first.header.prev_blockhash));
         self.branch
             .iter()
             .rev()
             .map(|(_, entry)| entry)
             .chain(iter::successors(before, |entry| {
-                self.stored.header(&entry.header.prev_blockhash)
+                self.index.header(&entry.header.prev_blockhash)
             }))
     }
 
-    /// The ancestor of the last entry of `branch` at `height`, or that entry itself. Below the
-    /// branch, walks back by parent hash until it reaches the active chain, then reads that by
-    /// height.
-    fn ancestor(&self, height: BlockHeight) -> Option<&HeaderEntry> {
-        let (first_hash, first) = self.branch.first()?;
-        if height >= first.height {
-            let position = usize::try_from(height.to_u32() - first.height.to_u32()).ok()?;
-            return self.branch.get(position).map(|(_, entry)| entry);
-        }
-        let mut hash = *first_hash;
-        let mut entry = first;
-        while entry.height > height {
-            if self.stored.is_active(hash, entry.height) {
-                return self.stored.header_at(height);
-            }
-            hash = entry.header.prev_blockhash;
-            entry = self.stored.header(&hash)?;
-        }
-        (entry.height == height).then_some(entry)
-    }
-
     /// The median time of the last entry of `branch` and its 10 ancestors, or of all its ancestors
-    /// near the genesis, as Bitcoin Core's `GetMedianTimePast`. `None` if an ancestor is missing.
-    fn median_time_past(&self) -> Option<BlockMtp> {
-        let (_, last) = self.branch.last()?;
-        let expected = MEDIAN_TIME_SPAN.min(usize::try_from(last.height.to_u32()).ok()? + 1);
+    /// near the genesis, as Bitcoin Core's `GetMedianTimePast`.
+    fn median_time_past(&self) -> BlockMtp {
+        // Near the genesis there are fewer: the walk ends there.
         let mut times: Vec<u32> = self
             .ancestors()
             .take(MEDIAN_TIME_SPAN)
             .map(|entry| entry.header.time.to_u32())
             .collect();
-        if times.len() != expected {
-            return None;
-        }
+
         times.sort_unstable();
-        Some(BlockMtp::from_u32(times[times.len() / 2]))
+        BlockMtp::from_u32(times[times.len() / 2])
     }
 }
