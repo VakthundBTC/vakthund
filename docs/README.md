@@ -26,7 +26,7 @@ Not in v0.1: relaying blocks, relaying or accepting transactions, a mempool, min
 
 1. [architecture/overview.md](architecture/overview.md): modules, calls, queues, module boundaries, lifecycle.
 2. [architecture/storage.md](architecture/storage.md): stores, atomicity, write ordering.
-3. [modules/](modules/): one folder per module with entities, state and interface.
+3. The [modules](#modules): one folder per module with entities, state and interface.
 4. [flows/](flows/README.md): communication, IBD, standard mode, reorg.
 
 ## Conventions

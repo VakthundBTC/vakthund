@@ -1,0 +1,21 @@
+# The docs as a website. To see it locally, with mdbook and mdbook-mermaid installed:
+#   mdbook-mermaid install . && mdbook serve --open
+
+[book]
+title = "Vakthund"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+# Without the default `index`, which renames README pages and breaks the links to them.
+use-default-preprocessors = false
+
+[preprocessor.links]
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output.html]
+git-repository-url = "https://github.com/VakthundBTC/vakthund"
+# Written by `mdbook-mermaid install`.
+additional-js = ["mermaid.min.js", "mermaid-init.js"]

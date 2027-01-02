@@ -1,0 +1,59 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**, book.toml, .github/workflows/docs.yml]
+  pull_request:
+    paths: [docs/**, book.toml, .github/workflows/docs.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MDBOOK_VERSION: v0.5.4
+  MERMAID_VERSION: v0.17.1
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install mdBook and the diagram plugin
+        run: |
+          mkdir -p "$HOME/bin"
+          for release in rust-lang/mdBook/releases/download/$MDBOOK_VERSION/mdbook-$MDBOOK_VERSION \
+                         badboy/mdbook-mermaid/releases/download/$MERMAID_VERSION/mdbook-mermaid-$MERMAID_VERSION; do
+            curl -sSfL "https://github.com/$release-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/bin"
+          done
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: mdbook-mermaid install . && mdbook build
+
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: target/book
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # Never interrupts a deployment.
+    concurrency: pages
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

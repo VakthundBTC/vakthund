@@ -3,3 +3,7 @@
 
 # JetBrains IDE (RustRover)
 .idea/
+
+# Written by `mdbook-mermaid install`
+/mermaid.min.js
+/mermaid-init.js
