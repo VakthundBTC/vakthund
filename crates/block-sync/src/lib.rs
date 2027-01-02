@@ -4,12 +4,14 @@ mod block_sync;
 mod config;
 mod context;
 mod error;
+mod handle;
 mod machine;
 mod queue;
 
 pub use block_sync::BlockSync;
 pub use config::BlockSyncConfig;
 pub use error::Error;
+pub use handle::BlockSyncHandle;
 pub use queue::{QueueReceiver, QueueSender, queue};
 
 /// Headers in one `headers` message.

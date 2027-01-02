@@ -116,6 +116,9 @@ Once a second the connection fails the requests whose deadline has passed, so a 
 
 An answer that arrives after its request timed out answers nothing: a `headers` is then taken for an announcement.
 
+Writing one message takes at most 60 seconds: with a peer that stops reading, the connection ends, and `net`
+[reconnects](#peers) after `reconnect_delay_secs`.
+
 P2P messages carry no request id: the answer is recognised by the peer it comes from and by its content.
 
 ### Routing table
@@ -125,8 +128,8 @@ P2P messages carry no request id: the answer is recognised by the peer it comes 
 | `ping`, `pong`                                     | `net`                                         |
 | `version`, `verack`, `sendheaders`                 | `net`                                         |
 | `headers`, `block`, `notfound` answering a request | the waiting [request](#requests)              |
-| `headers` answering no request                     | the `block-sync` queue                         |
-| `inv` containing at least one `MSG_BLOCK`          | the `block-sync` queue                         |
+| `headers` answering no request                     | the `block-sync` queue                        |
+| `inv` containing at least one `MSG_BLOCK`          | the `block-sync` queue                        |
 | *every other message*, including other `inv`       | dropped in v0.1                               |
 
 For `inv`, `net` keeps only `MSG_BLOCK` entries in their original order. It drops empty results, re-encodes
@@ -138,20 +141,20 @@ to follow. A full queue stops the node ([queue](../block-sync/state-machines.md#
 
 ## Stopping
 
-The node calls [`stop`](#stop) when it shuts down ([lifecycle](../../architecture/overview.md#lifecycle)); `block-sync`
-does not call it.
+`net` stops when the node asks it to ([lifecycle](../../architecture/overview.md#lifecycle)), or on a node failure of its
+own. Other modules cannot stop it.
 
 `net` closes every connection: a message being written is finished, messages queued for sending are dropped, and the
 TCP connection is closed. A connection flow in progress and a wait to reconnect end at once. `net` waits up to 5 seconds
-for the connections to close, then stops anyway. `keep_connected` is kept, so the same peers are connected at the next
-start-up.
+for the connections to close, then aborts the ones still open. Requests that were waiting for an answer fail with
+`Disconnected`. `keep_connected` is kept, so the same peers are connected at the next start-up.
 
 ---
 
 ## Interface
 
-Direct calls. In v0.1 the callers are `block-sync` and, for `stop`, the node. Every call that takes a peer id, except
-`get_peer`, fails for an unknown one.
+Direct calls. In v0.1 the callers are `block-sync` and, for everything but `get_headers` and `get_blocks`,
+[rpc](../rpc/README.md). Every call that takes a peer id, except `get_peer`, fails for an unknown one.
 
 ### get_peers(state?, features?)
 
@@ -195,10 +198,6 @@ Sends `getheaders` with the locator and the stop hash to the peer and returns th
 
 Sends `getdata` (`MSG_WITNESS_BLOCK`, BIP144) for the hashes to the peer and returns, for each hash, the block, or
 nothing when the peer answered `notfound` ([requests](#requests)).
-
-### stop()
-
-Closes every connection and stops `net` (see [stopping](#stopping)).
 
 ---
 

@@ -65,8 +65,8 @@ Blocks are downloaded in the order of the headers
    which are already stored (`has_block`) are not requested.
 3. `block-sync` calls `chain.store_block` with each received block. Rejected: a permanent failure of the sync peer (the
    block hash is not added to `invalid_blocks`).
-4. While the block after the tip is stored, `block-sync` calls `chain.connect_block` with its hash, and the tip moves to
-   it. Rejected by consensus: the block is added to the
+4. `block-sync` calls `chain.connect_block` for these blocks in height order, and the tip moves to each of them.
+   Rejected by consensus: the block is added to the
    [invalid blocks](../modules/block-sync/state-machines.md#invalid-blocks), the headers after it are dropped, and the
    sync peer fails permanently.
 5. `block-sync` requests the next `blocks_per_request` blocks, until the last block of the downloaded headers is
@@ -92,7 +92,7 @@ sequenceDiagram
         C -->> BS: rejected {reason}
         Note over BS: the sync peer fails permanently
     end
-    loop while the block after the tip is stored
+    loop for each of these blocks, in height order
         BS ->> C: chain.connect_block(hash of tip+1)
         C -->> BS: new tip, or rejected (invalid by consensus)
     end

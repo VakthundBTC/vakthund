@@ -4,9 +4,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use bitcoin::BlockHash;
+use interfaces::block_sync::{SyncMode, SyncStatus};
 use interfaces::chain::Chain;
 use interfaces::net::Net;
-use interfaces::queue::RoutedMessage;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
@@ -35,22 +35,10 @@ pub enum Mode {
 /// What an action returns.
 pub enum Outcome<E> {
     Event(E),
-    /// No event until what it waits for; the loop then runs the action again.
-    Wait(Until),
+    /// No event yet: the loop runs the action again after the delay.
+    Wait(Duration),
     /// Emitted by a terminal state, instead of an event.
     ModeChange(Mode),
-}
-
-/// What an action that returned `Wait` waits for.
-pub enum Until {
-    /// The loop puts it in the context.
-    Input,
-    Delay(Duration),
-}
-
-/// What the loop puts in the context for an action that waits.
-pub enum Input {
-    Announcement(RoutedMessage),
 }
 
 pub trait StateMachine {
@@ -87,7 +75,7 @@ pub trait StateMachine {
                     to: to.into(),
                 }))
             }
-            Outcome::Wait(until) => Ok(Outcome::Wait(until)),
+            Outcome::Wait(delay) => Ok(Outcome::Wait(delay)),
             Outcome::ModeChange(mode) => Ok(Outcome::ModeChange(mode)),
         }
     }
@@ -129,22 +117,29 @@ impl<N: Net, C: Chain> Machine<N, C> {
         }
     }
 
-    /// For the action that waits for an input; it takes it when it runs again.
-    pub fn set_input(&mut self, input: Input) {
-        let cx = match self {
-            Self::Ibd(machine) => machine.context_mut(),
-            Self::Standard(machine) => machine.context_mut(),
-            Self::Reorg(machine) => machine.context_mut(),
-        };
-        cx.input = Some(input);
-    }
-
     /// Ends the machine; its context goes to the next one.
     pub fn into_context(self) -> Context<N, C> {
         match self {
             Self::Ibd(machine) => machine.into_context(),
             Self::Standard(machine) => machine.into_context(),
             Self::Reorg(machine) => machine.into_context(),
+        }
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        match self {
+            Self::Ibd(machine) => SyncStatus {
+                mode: SyncMode::Ibd,
+                state: machine.state().into(),
+            },
+            Self::Standard(machine) => SyncStatus {
+                mode: SyncMode::Standard,
+                state: machine.state().into(),
+            },
+            Self::Reorg(machine) => SyncStatus {
+                mode: SyncMode::Reorg,
+                state: machine.state().into(),
+            },
         }
     }
 }

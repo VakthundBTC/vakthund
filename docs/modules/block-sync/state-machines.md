@@ -13,20 +13,20 @@ time: a candidate that is dropped is found again from a later announcement.
 
 In v0.1 every call a machine makes is synchronous: an action makes it and has its result before it goes on. This holds
 for the calls to `chain` and for the calls to `net`, requests to peers included: `net.get_headers` and `net.get_blocks`
-return the peer's answer, or fail ([requests](../net/README.md#requests)). An action never waits for a block
-announcement: the loop takes them from the [queue](#queue) ([the loop](#the-loop)).
+return the peer's answer, or fail ([requests](../net/README.md#requests)). Taking an announcement from the
+[queue](#queue) never waits – the result is always either the next announcement or nothing when the queue is empty.
 
 ## Actions and transitions
 
 Every machine works the same way. A machine is a state, a plain tag, and the data of the machine. Its behaviour is two
 functions:
 
-- The action of the current state, `act() -> Event | Wait(until)`. It may call `chain` and `net`, and change the
-  machine's data, but never the state. It runs when its state is entered, does its whole work, waiting for whatever it
-  calls, and returns an event, or `Wait` when it has nothing to do until an input from outside the machine arrives or
-  a delay passes; `until` says which. The loop then runs the same action again, an input put in the context first
-  ([the loop](#the-loop)). In v0.1 the only input is a block announcement, which the standard machine's Idle waits
-  for, and the only delay is the IBD machine's ChoosePeer [peer wait](#constants).
+- The action of the current state, `act() -> Event | Wait(delay)`. It may call `chain` and `net`, take announcements
+  from the queue, and change the machine's data, but never the state. It runs when its state is entered, does its whole
+  work, waiting for whatever it calls, and returns an event, or `Wait` when it has nothing to do until a delay passes.
+  The loop then runs the same action again ([the loop](#the-loop)). In v0.1 two states return `Wait`: the IBD machine's
+  ChoosePeer, with the [peer wait](#constants), and the standard machine's Idle, with the
+  [announcement wait](#constants).
 - The transition, `next(state, event) -> state`. It is pure: the new state depends only on the state and the event.
 
 An event returned by an action is pushed to the internal queue. When the loop takes it, `next` gives the new state and
@@ -57,18 +57,14 @@ machine of the new mode in its first state.
 any other event goes to the machine's `next`, the new state is entered, its action runs, and the action's event is
 pushed to the internal queue. Creating a machine enters its first state the same way.
 
-When the action returns `Wait`, the internal queue is empty, and the loop waits for what the action waits for:
+When the action returns `Wait`, the internal queue is empty: the loop sleeps for the delay and runs the action of the
+current state again. The action's event is then pushed to the internal queue.
 
-- an input: the loop waits for the next one, puts it in the context ([context](#context)) and runs the action of the
-  current state again, which takes the input. In v0.1 the only input is the next block announcement from the
-  [queue](#queue), taken when the standard machine is in Idle;
-- a delay: the loop sleeps for it and runs the action of the current state again.
+The answers of `net` are waited for inside the actions ([calls](#calls)). So the machine of the current mode runs from
+state to state until its `ModeChange`, and the loop gets control after every action.
 
-The action's event is then pushed to the internal queue. The internal queue always goes first, so inputs are taken
-only while an action waits for one.
-
-The answers of `net` are not inputs: they are waited for inside the actions ([calls](#calls)). So the machine of the
-current mode runs from state to state until its `ModeChange`, and the loop gets control after every action.
+After every action the loop publishes the [status](README.md#interface) and checks whether the node has asked it to stop
+([lifecycle](../../architecture/overview.md#lifecycle)). It stops only there, so an action always finishes.
 
 ### Modes
 
@@ -79,10 +75,10 @@ stored, and reorg mode back to standard mode, whose machine starts again in Idle
 
 ### Queue
 
-`net` pushes block announcements to the queue ([routing table](../net/README.md#routing-table)); the loop takes them
-in order, while an action waits ([the loop](#the-loop)). The queue holds at most 256 MiB of payloads. A push that
-would exceed that is a node failure, and the node stops: the node connects only to peers the operator chose and
-trusts, so a full queue means they flood it ([overview](../../architecture/overview.md)).
+The `net` pushes block announcements to the queue ([routing table](../net/README.md#routing-table)) and then the
+standard machine takes them in order, one each time [Idle](#idle) runs. The queue holds at most 256 MiB of
+payloads. A push that would exceed that is a node failure, and the node stops: the node connects only to peers the
+operator chose and trusts, so a full queue means they flood it ([overview](../../architecture/overview.md)).
 
 During IBD and reorg mode the queue is not read. IBD can last days, so the 256 MiB limit leaves ample room for
 announcements to accumulate. Each honest peer typically announces one header (`headers`) or block hash (`inv`)
@@ -99,11 +95,12 @@ restart: after a restart an invalid chain may be downloaded once more, and is fo
 
 ### Constants
 
-| Constant      | Value   | Meaning                                                    |
-|---------------|---------|------------------------------------------------------------|
-| queue size    | 256 MiB | payloads in the queue                                      |
-| `MAX_HEADERS` | 2000    | headers in one `headers` message                           |
-| peer wait     | 1 s     | how long ChoosePeer waits before it looks for a peer again |
+| Constant          | Value   | Meaning                                                      |
+|-------------------|---------|--------------------------------------------------------------|
+| queue size        | 256 MiB | payloads in the queue                                        |
+| `MAX_HEADERS`     | 2000    | headers in one `headers` message                             |
+| peer wait         | 1 s     | how long ChoosePeer waits before it looks for a peer again   |
+| announcement wait | 1 s     | how long Idle waits before it looks at the empty queue again |
 
 ## Context
 
@@ -116,15 +113,15 @@ to machine on a mode change:
 | `chain`        | the [chain](../chain/README.md#interface) calls                                                                |
 | config         | `sync_peer_attempts`, `blocks_per_request` and `minimum_chain_work` ([configuration](README.md#configuration)) |
 | invalid blocks | the [invalid blocks](#invalid-blocks)                                                                          |
-| input          | the input the loop gave ([the loop](#the-loop)), taken by the action that waited                               |
+| announcements  | the receiving end of the [queue](#queue)                                                                       |
 
 What each machine uses of it:
 
-| Machine          | Uses                                                                                             |
-|------------------|--------------------------------------------------------------------------------------------------|
-| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`; adds to the invalid blocks     |
-| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the input; reads the invalid blocks and adds to them |
-| Reorg machine    | adds to the invalid blocks                                                                       |
+| Machine          | Uses                                                                                         |
+|------------------|----------------------------------------------------------------------------------------------|
+| IBD machine      | `sync_peer_attempts`, `blocks_per_request`, `minimum_chain_work`; adds to the invalid blocks |
+| Standard machine | `sync_peer_attempts`, `blocks_per_request`, the announcements; reads the invalid blocks      |
+| Reorg machine    | adds to the invalid blocks                                                                   |
 
 The IBD machine calls `net.get_peers`, `net.get_headers` and `net.get_blocks`; the standard machine `net.get_headers`
 and `net.get_blocks`; the reorg machine only `chain`.
@@ -205,10 +202,10 @@ The headers of a peer that is behind stay stored and in the candidate: another p
 
 ### BlocksDownload
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes the next `blocks_per_request` blocks of the candidate after the tip whose `chain.header` does not have `has_block`, calls `net.get_blocks` for them, stores each with `chain.store_block`, and connects with `chain.connect_block` every stored block after the tip, in height order. |
-| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. `store_block` rejected: a permanent failure, `SyncPeerFailed` (the block hash is not added to `invalid_blocks`). `connect_block` rejected by consensus: the block is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`. |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | If the tip is neither the candidate's base nor one of its headers, the tip is on a fork the candidate leaves: `chain.disconnect_tip` until the tip is the base or one of the candidate's headers. Then it takes up to the next `blocks_per_request` blocks of the candidate after the tip, requests the ones whose `chain.header` does not have `has_block` via `net.get_blocks` and stores each with `chain.store_block`, and connects the batch in height order with `chain.connect_block`. |
+| Emits       | `MoreBlocks` when blocks of the candidate remain. `ModeChange` to standard mode when the candidate's last block is connected: IBD is done. `store_block` rejected: a permanent failure, `SyncPeerFailed` (the block hash is not added to `invalid_blocks`). `connect_block` rejected by consensus: the block is added to the [invalid blocks](#invalid-blocks), the candidate is cut before it, a permanent failure, `SyncPeerFailed`. The request failed: `SyncPeerFailed`.                  |
 
 ---
 
@@ -233,15 +230,15 @@ stateDiagram-v2
     DownloadBlocks --> [*]: ModeChange
 ```
 
-| Event                       | Emitted by                           | When                                                                                                                                     |
-|-----------------------------|--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `AnnouncementDropped`       | Idle                                 | empty `headers`, a known invalid block in `headers`, or an `inv` with no eligible hash                                                   |
-| `HeadersRequired`           | Idle                                 | an eligible block hash from `inv`, or `headers` whose first parent is unknown                                                            |
-| `MoreHeaders`               | LocateHeaders, DownloadHeaders       | an answer of 2000 headers without H                                                                                                      |
-| `CandidateFound`            | Idle, LocateHeaders, DownloadHeaders | the headers up to H are valid, have more chain work than the tip, and are stored, and no block of the candidate after its LCA is invalid |
-| `MoreBlocks`                | DownloadBlocks                       | a batch of blocks is stored, and blocks remain                                                                                           |
-| `ModeChange`                | DownloadBlocks                       | every block of the candidate is stored: to reorg mode, with the LCA and the blocks to connect                                            |
-| `CandidateDropped`          | every state                          | invalid headers or blocks, no more chain work than the tip, H gone from the peer's chain, or the peer failed                             |
+| Event                 | Emitted by                           | When                                                                                                                                     |
+|-----------------------|--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `AnnouncementDropped` | Idle                                 | empty `headers`, a known invalid block in `headers`, or an `inv` with no eligible hash                                                   |
+| `HeadersRequired`     | Idle                                 | an eligible block hash from `inv`, or `headers` whose first parent is unknown                                                            |
+| `MoreHeaders`         | LocateHeaders, DownloadHeaders       | an answer of 2000 headers without H                                                                                                      |
+| `CandidateFound`      | Idle, LocateHeaders, DownloadHeaders | the headers up to H are valid, have more chain work than the tip, and are stored, and no block of the candidate after its LCA is invalid |
+| `MoreBlocks`          | DownloadBlocks                       | a batch of blocks is stored, and blocks remain                                                                                           |
+| `ModeChange`          | DownloadBlocks                       | every block of the candidate is stored: to reorg mode, with the LCA and the blocks to connect                                            |
+| `CandidateDropped`    | every state                          | invalid headers or blocks, no more chain work than the tip, H gone from the peer's chain, or the peer failed                             |
 
 The candidate is the stored header chain the machine downloads, given by its last header. Its LCA is found by walking
 back from that header with `chain.header` until a header of the active chain (`chain.header_at` of its height returns
@@ -250,10 +247,10 @@ machine works on a candidate.
 
 ### Idle
 
-| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Drops the data of the previous candidate. With no input, returns `Wait` for an input: the loop waits for the next block announcement from the queue, puts it in the context and runs Idle again, which takes it. For a nonempty `headers` message with no known invalid block, its peer becomes the machine's peer and H is its last header's hash. Idle looks up the first header's parent with `chain.header`. If it is stored, the announced headers are complete, handled as below.      |
-| Emits       | `AnnouncementDropped` for empty `headers`, a known invalid block in `headers` or an `inv` with no eligible hash. `HeadersRequired` with H when the parent is not stored or H came from `inv`. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)).                                                                                                                                                       |
+| Holds       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Drops the data of the previous candidate. Takes the next block announcement from the [queue](#queue). If the queue is empty, returns `Wait` with the [announcement wait](#constants). For a nonempty `headers` message with no known invalid block, its peer becomes the machine's peer and H is its last header's hash. Idle looks up the first header's parent with `chain.header`. If it is stored, the announced headers are complete, handled as below. |
+| Emits       | `AnnouncementDropped` for empty `headers`, a known invalid block in `headers` or an `inv` with no eligible hash. `HeadersRequired` with H when the parent is not stored or H came from `inv`. When the parent is the tip, the LCA is the tip: the reorg appends ([append new header](../../flows/mode-standard.md#append-new-header)).                                                                                                                       |
 
 For `inv`, Idle scans backwards for the last `MSG_BLOCK` it can follow, skipping known invalid blocks and stored
 headers with no more chain work than the tip. The announcing peer becomes the machine's peer and the selected
@@ -286,9 +283,9 @@ When the headers are complete (the announced headers in Idle, or the last answer
 
 ### DownloadBlocks
 
-| Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                                                      |
-|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                                                           |
+| Holds       | the candidate's LCA, its blocks after the LCA, and how many of them, in order, are known to be stored                                                                                                                                                                |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | After the blocks known to be stored, takes the next `blocks_per_request` blocks of the candidate whose `chain.header` does not have `has_block`, skipping the others, calls `net.get_blocks` for them, and stores each with `chain.store_block`.                     |
 | Emits       | `MoreBlocks` when blocks remain. `ModeChange` to reorg mode, with the LCA and the candidate's blocks after it, when every block is stored. `CandidateDropped` when `store_block` rejects a block (without adding it to `invalid_blocks`) or when the request failed. |
 
 ---
@@ -297,36 +294,42 @@ When the headers are complete (the announced headers in Idle, or the last answer
 
 The reorg machine moves the tip from the active chain to a candidate whose blocks are all stored. It sends no requests,
 and no announcement is read while it runs. It starts in Start, which decides the path. Appending is a reorg with
-k = 0, where k = tip − height(LCA). Each state's action does all of its work on entering and emits one event.
+k = 0, where k = tip − height(LCA). Each block-mutating state disconnects or connects one block per step and emits
+`MoreBlocks` while blocks remain, so the loop gets control between blocks.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Start
     Start --> RevertOldBlocks: Fork
     Start --> ConnectNewBlocks: Append
+    RevertOldBlocks --> RevertOldBlocks: MoreBlocks
     RevertOldBlocks --> ConnectNewBlocks: OldBlocksReverted
+    ConnectNewBlocks --> ConnectNewBlocks: MoreBlocks
     ConnectNewBlocks --> RevertNewBlocks: BlockRejected
+    RevertNewBlocks --> RevertNewBlocks: MoreBlocks
     RevertNewBlocks --> ConnectOldBlocks: NewBlocksReverted
+    ConnectOldBlocks --> ConnectOldBlocks: MoreBlocks
     ConnectNewBlocks --> [*]: ModeChange
     RevertNewBlocks --> [*]: ModeChange
     ConnectOldBlocks --> [*]: ModeChange
 ```
 
-| Event               | Emitted by                                                  | When                                                                                                   |
-|---------------------|-------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
-| `Fork`              | Start                                                       | k > 0: the tip is not the LCA; the old blocks are recorded                                             |
-| `Append`            | Start                                                       | k = 0: the tip is the LCA                                                                              |
-| `OldBlocksReverted` | RevertOldBlocks                                             | the tip is the LCA                                                                                     |
-| `BlockRejected`     | ConnectNewBlocks                                            | `connect_block` rejected a block by consensus, which is added to the [invalid blocks](#invalid-blocks) |
-| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                 | the tip is the LCA again                                                                               |
-| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks | the reorg has ended, connected or rolled back: to standard mode                                        |
+| Event               | Emitted by                                                           | When                                                                                                   |
+|---------------------|----------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
+| `Fork`              | Start                                                                | k > 0: the tip is not the LCA; the old blocks are recorded                                             |
+| `Append`            | Start                                                                | k = 0: the tip is the LCA                                                                              |
+| `MoreBlocks`        | RevertOldBlocks, ConnectNewBlocks, RevertNewBlocks, ConnectOldBlocks | one block was connected or disconnected, and blocks remain for this state                              |
+| `OldBlocksReverted` | RevertOldBlocks                                                      | the tip is the LCA                                                                                     |
+| `BlockRejected`     | ConnectNewBlocks                                                     | `connect_block` rejected a block by consensus, which is added to the [invalid blocks](#invalid-blocks) |
+| `NewBlocksReverted` | RevertNewBlocks, when k > 0                                          | the tip is the LCA again                                                                               |
+| `ModeChange`        | ConnectNewBlocks, RevertNewBlocks (k = 0), ConnectOldBlocks          | the reorg has ended, connected or rolled back: to standard mode                                        |
 
 The machine keeps, in every state:
 
 | Data       | What it is                                                                                             |
 |------------|--------------------------------------------------------------------------------------------------------|
 | LCA        | the block of the active chain where the candidate leaves it; given by `ModeChange`                     |
-| new blocks | the candidate's blocks after the LCA, in height order; given by `ModeChange`                           |
+| new blocks | the candidate's blocks after the LCA still to connect, in height order; given by `ModeChange`          |
 | k          | tip − height(LCA), computed in Start                                                                   |
 | old blocks | the active chain's blocks after the LCA, in height order; recorded in Start when k > 0, for a rollback |
 
@@ -339,31 +342,31 @@ The machine keeps, in every state:
 
 ### RevertOldBlocks
 
-| Holds       | —                                                              |
-|-------------|----------------------------------------------------------------|
-| On entering | Calls `chain.disconnect_tip` k times. The tip is then the LCA. |
-| Emits       | `OldBlocksReverted`                                            |
+| Holds       | —                                                                              |
+|-------------|--------------------------------------------------------------------------------|
+| On entering | Calls `chain.disconnect_tip` once.                                             |
+| Emits       | `OldBlocksReverted` when the resulting tip is the LCA; `MoreBlocks` otherwise. |
 
 ### ConnectNewBlocks
 
-| Holds       | —                                                                                                                                                                 |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.connect_block` for the new blocks in height order, until one is rejected by consensus; that block is added to the [invalid blocks](#invalid-blocks). |
-| Emits       | `ModeChange` to standard mode when every new block is connected. `BlockRejected` when one is rejected by consensus.                                               |
+| Holds       | —                                                                                                                                                                  |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | Takes the next block from `new blocks` and calls `chain.connect_block` for it. If rejected by consensus, adds that block to the [invalid blocks](#invalid-blocks). |
+| Emits       | `MoreBlocks` when more new blocks remain. `ModeChange` to standard mode when the last new block is connected. `BlockRejected` on consensus failure.                |
 
 ### RevertNewBlocks
 
-| Holds       | —                                                                                      |
-|-------------|----------------------------------------------------------------------------------------|
-| On entering | Calls `chain.disconnect_tip` until the tip is the LCA.                                 |
-| Emits       | `NewBlocksReverted` when k > 0. `ModeChange` to standard mode when k = 0: rolled back. |
+| Holds       | —                                                                                                                                      |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| On entering | If the tip is not the LCA, calls `chain.disconnect_tip` once.                                                                          |
+| Emits       | `MoreBlocks` when the tip is still not the LCA; otherwise `NewBlocksReverted` when k > 0, or `ModeChange` to standard mode when k = 0. |
 
 ### ConnectOldBlocks
 
-| Holds       | —                                                                                             |
-|-------------|-----------------------------------------------------------------------------------------------|
-| On entering | Calls `chain.connect_block` for the old blocks in height order. The tip is the old tip again. |
-| Emits       | `ModeChange` to standard mode: rolled back                                                    |
+| Holds       | —                                                                                                   |
+|-------------|-----------------------------------------------------------------------------------------------------|
+| On entering | Takes the next block from `old blocks` and calls `chain.connect_block` for it.                      |
+| Emits       | `MoreBlocks` when more old blocks remain; `ModeChange` to standard mode when the last is connected. |
 
 Any other error from `chain`, a rejection that is not by consensus included, and any rejection in ConnectOldBlocks,
 whose blocks were connected before, are an error of the action: a node failure.

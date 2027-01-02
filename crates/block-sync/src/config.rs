@@ -1,3 +1,5 @@
+use std::num::{NonZeroU32, NonZeroUsize};
+
 use bitcoin::Network;
 use bitcoin::pow::Work;
 use serde::de::Error as _;
@@ -7,8 +9,8 @@ use serde::{Deserialize, Deserializer};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BlockSyncConfig {
-    pub sync_peer_attempts: u32,
-    pub blocks_per_request: usize,
+    pub sync_peer_attempts: NonZeroU32,
+    pub blocks_per_request: NonZeroUsize,
     /// `None` takes the network's default: see [`BlockSyncConfig::minimum_chain_work`].
     #[serde(deserialize_with = "deserialize_work")]
     pub minimum_chain_work: Option<Work>,
@@ -17,8 +19,8 @@ pub struct BlockSyncConfig {
 impl Default for BlockSyncConfig {
     fn default() -> Self {
         Self {
-            sync_peer_attempts: 3,
-            blocks_per_request: 16,
+            sync_peer_attempts: const { NonZeroU32::new(3).unwrap() },
+            blocks_per_request: const { NonZeroUsize::new(16).unwrap() },
             minimum_chain_work: None,
         }
     }

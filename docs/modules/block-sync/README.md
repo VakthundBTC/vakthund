@@ -47,8 +47,9 @@ Through `net`, the module asks peers for the following messages:
 | `get_headers` | `getheaders` | protocol version, block locator, stop hash           | header download, last common ancestor search |
 | `get_blocks`  | `getdata`    | inventory items of type `MSG_WITNESS_BLOCK` (BIP144) | block download                               |
 
-A request that fails (timeout, the peer disconnected, a block not found) is tried again up to `sync_peer_attempts`
-times; then the peer has failed ([failed requests](state-machines.md#failed-requests)).
+A request that timed out, or a block that was not found, is asked for again, up to `sync_peer_attempts` times, then –
+the peer has failed. If the peer disconnects, the request is not repeated and the peer has failed
+immediately. ([failed requests](state-machines.md#failed-requests)).
 
 --- 
 
@@ -57,14 +58,18 @@ times; then the peer has failed ([failed requests](state-machines.md#failed-requ
 `block-sync` exposes no calls to other modules. Its only input from other modules is its queue of block announcements,
 which `net` reaches through a push-only interface: it can push a message, but cannot read the queue.
 
+Via its handle instance, `block-sync` exposes status updates for the state machine. The`handle.status()` returns the
+current mode (`ibd`,`standard` or `reorg`) and the name of the current machine's state, or
+nothing until`block-sync` has started.
+
 ---
 
 ## Configuration
 
 ```toml
 [block-sync]
-sync_peer_attempts = 3     # attempts of a request before its peer has failed
-blocks_per_request = 16    # blocks asked for in one get_blocks request
+sync_peer_attempts = 3     # attempts of a request before its peer has failed; at least 1
+blocks_per_request = 16    # blocks asked for in one get_blocks request; at least 1
 # minimum_chain_work = "0x..." # below it the node is in IBD; optional, the defaults per network are below
 ```
 

@@ -2,6 +2,7 @@
 
 use std::cmp::min;
 use std::mem;
+use std::time::Duration;
 
 use bitcoin::block::Header;
 use bitcoin::encoding::decode_from_slice;
@@ -14,8 +15,11 @@ use interfaces::queue::RoutedMessage;
 
 use crate::context::{Context, ContextHolder};
 use crate::error::Error;
-use crate::machine::{Fork, Input, Mode, Outcome, StateMachine, Until};
+use crate::machine::{Fork, Mode, Outcome, StateMachine};
 use crate::{MAX_HEADERS, locator_heights};
+
+/// How long the loop waits before it runs Idle again when the queue is empty.
+const ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub enum State {
@@ -97,9 +101,9 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         self.blocks_to_download.clear();
         self.downloaded = 0;
 
-        match self.ctx.input.take() {
-            None => Ok(Outcome::Wait(Until::Input)),
-            Some(Input::Announcement(message)) => Ok(self.announced(message).await?),
+        match self.ctx.announcements.try_recv()? {
+            Some(message) => self.announced(message).await,
+            None => Ok(Outcome::Wait(ANNOUNCEMENT_WAIT)),
         }
     }
 
@@ -216,7 +220,7 @@ impl<N: Net, C: Chain> StandardMachine<N, C> {
         let mut end = begin;
 
         let batch_size = min(
-            self.ctx.config.blocks_per_request,
+            self.ctx.config.blocks_per_request.get(),
             self.blocks_to_download.len() - begin,
         );
 
@@ -401,10 +405,6 @@ impl<N: Net, C: Chain> StateMachine for StandardMachine<N, C> {
 }
 
 impl<N: Net, C: Chain> ContextHolder<N, C> for StandardMachine<N, C> {
-    fn context_mut(&mut self) -> &mut Context<N, C> {
-        &mut self.ctx
-    }
-
     fn into_context(self) -> Context<N, C> {
         self.ctx
     }
