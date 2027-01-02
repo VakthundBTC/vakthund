@@ -5,11 +5,8 @@ use std::process::ExitCode;
 
 use bitcoin::{Network, TestnetVersion};
 use clap::{Parser, Subcommand, ValueEnum};
-use rpc::types::{
-    AddPeerParams, GetBlockParams, GetCoinParams, GetHeaderAtParams, GetHeaderParams,
-    GetPeersParams, PeerIdParams, PeerStateInfo,
-};
-use rpc::{ClientError, RpcClient};
+use rpc::types::PeerStateInfo;
+use rpc::{ApiClient as _, ClientError, RpcClient};
 use serde::de::{Error as _, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -38,7 +35,7 @@ struct Cli {
     )]
     network: Network,
 
-    /// Connect to the optional HTTP JSON-RPC server (`ip:port`) instead of the Unix socket.
+    /// Connect to the optional TCP server (`ip:port`) instead of the Unix socket.
     #[arg(long, global = true)]
     rpc: Option<SocketAddr>,
 
@@ -117,7 +114,7 @@ enum CliError {
     },
     #[error("invalid configuration: {0}")]
     ParseConfig(#[from] toml::de::Error),
-    #[error(transparent)]
+    #[error("{}", describe(.0))]
     Client(#[from] ClientError),
     #[error("failed to format output: {0}")]
     Format(#[from] serde_json::Error),
@@ -149,39 +146,36 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Stop => client.stop().await?,
         Command::Tip => print_json(&client.get_tip().await?)?,
         Command::Header { hash } => {
-            print_json(&client.get_header(GetHeaderParams { hash }).await?)?;
+            print_json(&client.get_header(hash).await?)?;
         }
         Command::HeaderAt { height } => {
-            print_json(&client.get_header_at(GetHeaderAtParams { height }).await?)?;
+            print_json(&client.get_header_at(height).await?)?;
         }
-        Command::Block { hash } => print_json(&client.get_block(GetBlockParams { hash }).await?)?,
+        Command::Block { hash } => print_json(&client.get_block(hash).await?)?,
         Command::Coin { txid, vout } => {
-            print_json(&client.get_coin(GetCoinParams { txid, vout }).await?)?;
+            print_json(&client.get_coin(txid, vout).await?)?;
         }
         Command::Peers {
             state,
             required_features,
         } => {
-            let params = GetPeersParams {
-                state: state.map(Into::into),
-                required_features,
-            };
-            print_json(&client.get_peers(params).await?)?;
+            let state = state.map(Into::into);
+            print_json(&client.get_peers(state, required_features).await?)?;
         }
-        Command::Peer { id } => print_json(&client.get_peer(PeerIdParams { id }).await?)?,
+        Command::Peer { id } => print_json(&client.get_peer(id).await?)?,
         Command::AddPeer { address } => {
-            print_json(&client.add_peer(AddPeerParams { address }).await?)?;
+            print_json(&client.add_peer(address).await?)?;
         }
-        Command::RemovePeer { id } => client.remove_peer(PeerIdParams { id }).await?,
-        Command::ConnectPeer { id } => client.connect_peer(PeerIdParams { id }).await?,
-        Command::DisconnectPeer { id } => client.disconnect_peer(PeerIdParams { id }).await?,
+        Command::RemovePeer { id } => client.remove_peer(id).await?,
+        Command::ConnectPeer { id } => client.connect_peer(id).await?,
+        Command::DisconnectPeer { id } => client.disconnect_peer(id).await?,
     }
     Ok(())
 }
 
 fn build_client(
     socket: Option<PathBuf>,
-    http: Option<SocketAddr>,
+    tcp: Option<SocketAddr>,
     config_path: Option<&Path>,
     datadir: Option<PathBuf>,
     network: Network,
@@ -189,8 +183,8 @@ fn build_client(
     if let Some(path) = socket {
         return Ok(RpcClient::unix(path));
     }
-    if let Some(address) = http {
-        return Ok(RpcClient::http(address));
+    if let Some(address) = tcp {
+        return Ok(RpcClient::tcp(address));
     }
     if let Some(path) = config_path {
         let text = fs::read_to_string(path).map_err(|source| CliError::ReadConfig {
@@ -206,6 +200,20 @@ fn build_client(
         return Ok(RpcClient::unix(rpc::socket_path(&dir)));
     }
     Err(CliError::MissingTarget)
+}
+
+/// `jsonrpsee` prints the error of a call as a Rust struct.
+fn describe(error: &ClientError) -> String {
+    let ClientError::Call(error) = error else {
+        return error.to_string();
+    };
+    let data = error.data().map(|data| format!(": {data}"));
+    format!(
+        "rpc error {}: {}{}",
+        error.code(),
+        error.message(),
+        data.unwrap_or_default()
+    )
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {

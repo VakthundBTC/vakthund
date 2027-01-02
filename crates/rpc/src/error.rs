@@ -6,12 +6,9 @@ use std::path::PathBuf;
 
 use interfaces::chain::ChainError;
 use interfaces::net::NetError;
-use serde::{Deserialize, Serialize};
+use jsonrpsee::types::ErrorObjectOwned;
 
 /// Standard JSON-RPC 2.0 error codes.
-pub const PARSE_ERROR: i32 = -32700;
-pub const INVALID_REQUEST: i32 = -32600;
-pub const METHOD_NOT_FOUND: i32 = -32601;
 pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
 
@@ -37,7 +34,7 @@ pub enum Error {
 }
 
 /// Error returned inside a JSON-RPC 2.0 error response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("rpc error {code}: {message}")]
 pub struct RpcError {
     pub code: i32,
@@ -52,24 +49,18 @@ impl RpcError {
         }
     }
 
-    pub fn parse_error(message: impl Into<String>) -> Self {
-        Self::new(PARSE_ERROR, message)
-    }
-
-    pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::new(INVALID_REQUEST, message)
-    }
-
-    pub fn method_not_found(method: &str) -> Self {
-        Self::new(METHOD_NOT_FOUND, format!("unknown method: {method}"))
-    }
-
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(INVALID_PARAMS, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(INTERNAL_ERROR, message)
+    }
+}
+
+impl From<RpcError> for ErrorObjectOwned {
+    fn from(error: RpcError) -> Self {
+        Self::owned(error.code, error.message, None::<()>)
     }
 }
 
