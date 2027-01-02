@@ -5,7 +5,7 @@ header and block, and then follows new blocks and reorgs.
 
 v0.1 has no transaction relay, mempool, mining or wallet.
 
-**Documentation:** [docs/README.md](docs/README.md)
+**Documentation:** [vakthundbtc.github.io/vakthund](https://vakthundbtc.github.io/vakthund/)
 
 ## Build
 
@@ -41,7 +41,7 @@ The sync starts by itself and continues where it stopped after a restart. It is 
 
 Stop the node with Ctrl+C or with `vakthund-cli stop`.
 
-All options: [configuration](docs/architecture/overview.md#configuration).
+All options: [configuration](https://vakthundbtc.github.io/vakthund/architecture/overview.html#configuration).
 
 ## Docker
 
@@ -86,4 +86,4 @@ curl -d '{"jsonrpc":"2.0","id":1,"method":"get_tip"}' http://127.0.0.1:8332
 
 The HTTP server has no password, so do not expose it to a network.
 
-All methods: [RPC documentation](docs/modules/rpc/README.md).
+All methods: [RPC documentation](https://vakthundbtc.github.io/vakthund/modules/rpc/README.html).
