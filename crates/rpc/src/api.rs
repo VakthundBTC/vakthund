@@ -5,12 +5,11 @@ use std::str::FromStr;
 use bitcoin::{BlockHash, BlockHeight, Network, OutPoint, Txid};
 use bitcoin_p2p_messages::ServiceFlags;
 use interfaces::block_sync::BlockSync;
-use interfaces::chain::{Chain, ChainError, ChainFailure};
+use interfaces::chain::Chain;
 use interfaces::net::{Net, PeerId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::RpcError;
@@ -28,7 +27,6 @@ pub struct RpcService<N, C, B> {
     chain: C,
     block_sync: B,
     node_shutdown: CancellationToken,
-    chain_failures: mpsc::UnboundedSender<ChainFailure>,
 }
 
 impl<N, C, B> RpcService<N, C, B> {
@@ -38,7 +36,6 @@ impl<N, C, B> RpcService<N, C, B> {
         chain: C,
         block_sync: B,
         node_shutdown: CancellationToken,
-        chain_failures: mpsc::UnboundedSender<ChainFailure>,
     ) -> Self {
         Self {
             network,
@@ -46,7 +43,6 @@ impl<N, C, B> RpcService<N, C, B> {
             chain,
             block_sync,
             node_shutdown,
-            chain_failures,
         }
     }
 }
@@ -128,16 +124,6 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
         }
     }
 
-    /// A failure of `chain` is a node failure: besides the answer to the client, it is reported, so
-    /// that the node stops (`docs/modules/chain/README.md`, "Execution").
-    fn check_chain<T>(&self, result: Result<T, ChainError>) -> Result<T, RpcError> {
-        if let Err(ChainError::Fatal(failure)) = &result {
-            // The receiver is gone only when the node is already stopping.
-            let _ = self.chain_failures.send(failure.clone());
-        }
-        result.map_err(RpcError::from)
-    }
-
     pub async fn get_status(&self) -> Result<GetStatusResult, RpcError> {
         let sync = self.block_sync.status();
         Ok(GetStatusResult::new(self.network, sync))
@@ -149,7 +135,7 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
     }
 
     pub async fn get_tip(&self) -> Result<GetTipResult, RpcError> {
-        let tip = self.check_chain(self.chain.tip().await)?;
+        let tip = self.chain.tip().await?;
         Ok(tip.into())
     }
 
@@ -158,7 +144,7 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
         params: GetHeaderParams,
     ) -> Result<Option<GetHeaderResult>, RpcError> {
         let hash = parse_block_hash(&params.hash)?;
-        let entry = self.check_chain(self.chain.header(hash).await)?;
+        let entry = self.chain.header(hash).await?;
         Ok(entry.map(GetHeaderResult::from))
     }
 
@@ -166,11 +152,10 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
         &self,
         params: GetHeaderAtParams,
     ) -> Result<Option<GetHeaderAtResult>, RpcError> {
-        let entry = self.check_chain(
-            self.chain
-                .header_at(BlockHeight::from_u32(params.height))
-                .await,
-        )?;
+        let entry = self
+            .chain
+            .header_at(BlockHeight::from_u32(params.height))
+            .await?;
         Ok(entry.map(GetHeaderResult::from))
     }
 
@@ -179,17 +164,19 @@ impl<N: Net, C: Chain, B: BlockSync> RpcService<N, C, B> {
         params: GetBlockParams,
     ) -> Result<Option<GetBlockResult>, RpcError> {
         let hash = parse_block_hash(&params.hash)?;
-        let block = self.check_chain(self.chain.block(hash).await)?;
+        let block = self.chain.block(hash).await?;
         Ok(block.map(GetBlockResult::from))
     }
 
     pub async fn get_coin(&self, params: GetCoinParams) -> Result<Option<GetCoinResult>, RpcError> {
         let txid = parse_txid(&params.txid)?;
-        let outpoint = OutPoint {
-            txid,
-            vout: params.vout,
-        };
-        let coin = self.check_chain(self.chain.coin(outpoint).await)?;
+        let coin = self
+            .chain
+            .coin(OutPoint {
+                txid,
+                vout: params.vout,
+            })
+            .await?;
         Ok(coin.map(GetCoinResult::from))
     }
 

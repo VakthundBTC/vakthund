@@ -83,7 +83,7 @@ impl ConnectionHandle {
 }
 
 /// The task ends gracefully when `token` is cancelled and is aborted immediately when `aborted`
-/// is cancelled; `tracker` lets [`interfaces::net::Net::stop`] wait for it.
+/// is cancelled; `tracker` lets [`crate::NetManager::run`] wait for it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's whole configuration"

@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::peer_list::{PeerList, PeerRecord, peer_id};
 use crate::requests::{BlocksRequest, HeadersRequest, Request};
 
-/// How long [`Net::stop`] waits for the connections to close.
+/// How long [`NetManager::run`] waits for the connections to close when it ends.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct NetManager<Q> {
@@ -37,7 +37,7 @@ pub struct NetManager<Q> {
     reports_tx: mpsc::UnboundedSender<Report>,
     /// Taken by [`NetManager::run`] for as long as it runs.
     reports: Mutex<mpsc::UnboundedReceiver<Report>>,
-    /// Every connection's token is its child.
+    /// Cancelled when [`NetManager::run`] ends. Every connection's token is its child.
     stopped: CancellationToken,
     /// Cancelled after [`STOP_TIMEOUT`] to drop connection tasks stuck in writes.
     aborted: CancellationToken,
@@ -140,9 +140,17 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
         })
     }
 
+    /// Runs until `stop` is cancelled or a node failure occurs, and closes every connection before
+    /// it returns (`docs/modules/net/README.md`, "Stopping").
+    pub async fn run(self: Arc<Self>, stop: CancellationToken) -> Result<(), Error> {
+        let result = self.serve(&stop).await;
+        self.close_connections().await;
+        result
+    }
+
     /// Connects to every peer with `keep_connected` and no connection yet, then applies the
-    /// connections' reports. Returns `Ok` after [`Net::stop`], an error on a node failure.
-    pub async fn run(&self) -> Result<(), Error> {
+    /// connections' reports.
+    async fn serve(&self, stop: &CancellationToken) -> Result<(), Error> {
         let mut reports = self.reports.lock().await;
         {
             let mut peers = self.peers.lock().await;
@@ -162,8 +170,22 @@ impl<Q: MessageQueue + 'static> NetManager<Q> {
                     // The manager holds a sender, so the channel never closes.
                     self.apply(report.ok_or(Error::Closed)?).await?;
                 }
-                () = self.stopped.cancelled() => return Ok(()),
+                () = stop.cancelled() => return Ok(()),
             }
+        }
+    }
+
+    /// Waits at most `STOP_TIMEOUT` for connections to close cleanly, then aborts any connection
+    /// still blocked in a write so its channels drop.
+    async fn close_connections(&self) {
+        self.stopped.cancel();
+        self.tracker.close();
+        if time::timeout(STOP_TIMEOUT, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            self.aborted.cancel();
+            self.tracker.wait().await;
         }
     }
 
@@ -347,21 +369,6 @@ impl<Q: MessageQueue + 'static> Net for NetManager<Q> {
         self.request(id, Request::Blocks(BlocksRequest::new(hashes, reply)))
             .await?;
         answer.await.unwrap_or(Err(NetError::Disconnected))
-    }
-
-    /// `docs/modules/net/README.md`, "Stopping". Waits at most `STOP_TIMEOUT` for connections to
-    /// close cleanly, then aborts any connection still blocked in a write so its channels drop.
-    async fn stop(&self) -> Result<(), NetError> {
-        self.stopped.cancel();
-        self.tracker.close();
-        if time::timeout(STOP_TIMEOUT, self.tracker.wait())
-            .await
-            .is_err()
-        {
-            self.aborted.cancel();
-            self.tracker.wait().await;
-        }
-        Ok(())
     }
 }
 

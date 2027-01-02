@@ -174,9 +174,6 @@ pub trait Net: Send + Sync {
         id: PeerId,
         hashes: Vec<BlockHash>,
     ) -> impl Future<Output = Result<Blocks, NetError>> + Send;
-
-    /// Closes every connection and waits for them, for a bounded time; `keep_connected` is kept.
-    fn stop(&self) -> impl Future<Output = Result<(), NetError>> + Send;
 }
 
 impl<N: Net> Net for Arc<N> {
@@ -226,9 +223,5 @@ impl<N: Net> Net for Arc<N> {
         hashes: Vec<BlockHash>,
     ) -> impl Future<Output = Result<Blocks, NetError>> + Send {
         (**self).get_blocks(id, hashes)
-    }
-
-    fn stop(&self) -> impl Future<Output = Result<(), NetError>> + Send {
-        (**self).stop()
     }
 }
